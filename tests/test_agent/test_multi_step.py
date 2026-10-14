@@ -2084,3 +2084,64 @@ class TestAHostThatRefusesByAnsweringNothing:
         from oold.agent.extraction import _refused_to_compile
 
         assert _refused_to_compile(ValueError("m answered with no choices, so there is nothing to read"))
+
+
+class TestWhatAPropertyHoldsIsSaid:
+    """A property taking a reference says what it could reach, and one
+    taking an object said nothing, so the step chose between a described
+    name and a bare one.
+    """
+
+    SCHEMA = {
+        "type": "object",
+        "properties": {
+            "entities": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string"},
+                        "id": {"type": "string"},
+                        "name": {"type": "array", "items": {"type": "string"}},
+                        "supply": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "type": {"type": "string"},
+                                    "item": {"type": "string"},
+                                    "requiredQuantity": {"type": "string"},
+                                },
+                            },
+                        },
+                    },
+                },
+            }
+        },
+    }
+
+    def _held(self):
+        from oold.agent.extraction import _held_by
+
+        return _held_by(replace(request(), schema=self.SCHEMA))
+
+    def test_a_property_taking_an_object_names_what_it_carries(self):
+        assert self._held()["supply"] == ("item", "requiredQuantity")
+
+    def test_the_class_and_id_slots_are_not_named(self):
+        """They are bookkeeping, not something the document states."""
+        assert not {"id", "type"} & set(self._held()["supply"])
+
+    def test_a_property_taking_a_literal_is_not_annotated(self):
+        assert "name" not in self._held()
+
+    def test_the_prompt_says_it(self):
+        from oold.agent.prompts import build_property_messages
+
+        messages = build_property_messages(
+            replace(request(), schema=self.SCHEMA),
+            {"e1": ("name", "supply")},
+            holds={"supply": ("item", "requiredQuantity")},
+        )
+        assert "supply (holds an object with item, requiredQuantity)" in messages[0].content

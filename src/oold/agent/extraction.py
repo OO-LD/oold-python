@@ -1101,7 +1101,13 @@ class ExtractionAgent:
         placed = tuple(dict.fromkeys(name for entity in plan for name in entity.classes))
         narrowed = self.enforcement.with_catalogue(placed or None) if placed else self.enforcement
         messages = build_property_messages(
-            request, available, named, _reachable_by(plan, request), enforcement=narrowed, flags=self.property_flags
+            request,
+            available,
+            named,
+            _reachable_by(plan, request),
+            _held_by(request),
+            enforcement=narrowed,
+            flags=self.property_flags,
         )
         constrained = self.enforcement.decode_constraint is not DecodeConstraint.NONE and self.constrain_properties
         response_format = prepared if constrained else None
@@ -2543,6 +2549,27 @@ def _descends(name: str, admitted: set[str], lineage: dict[str, tuple[str, ...]]
         seen.add(current)
         queue.extend(lineage.get(current, ()))
     return False
+
+
+def _held_by(request: ExtractionRequest) -> dict[str, tuple[str, ...]]:
+    """Per property that takes an object, what that object carries.
+
+    The step is choosing between names, and a name alone does not say that
+    `supply` holds the thing needed and how much of it while
+    `recipeIngredient` holds a list. A property taking a reference already
+    says what it could reach; this is the same courtesy for one taking an
+    object.
+    """
+    found: dict[str, tuple[str, ...]] = {}
+    for shape in _entity_shapes(request.schema):
+        for name, slot in (shape.get("properties") or {}).items():
+            inner = slot.get("items", slot) if isinstance(slot, dict) else {}
+            if not isinstance(inner, dict) or not isinstance(inner.get("properties"), dict):
+                continue
+            carried = [key for key in inner["properties"] if key not in (*_CLASS_KEYS, *_ID_KEYS)]
+            if carried:
+                found.setdefault(name, tuple(carried))
+    return found
 
 
 def _reachable_by(plan: tuple[PlannedEntity, ...], request: ExtractionRequest) -> dict[str, tuple[str, ...]]:

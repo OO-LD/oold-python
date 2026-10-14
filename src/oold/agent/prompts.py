@@ -395,6 +395,7 @@ def build_property_messages(
     offered: Mapping[str, Sequence[str]],
     named: Mapping[str, str] | None = None,
     points_at: Mapping[str, Sequence[str]] | None = None,
+    holds: Mapping[str, Sequence[str]] | None = None,
     enforcement: Enforcement | None = None,
     flags: bool = False,
 ) -> list[Message]:
@@ -404,6 +405,14 @@ def build_property_messages(
     properties are listed in the system message as well as enumerated in the
     answer shape, because an arm that shows no schema still has to say what the
     names are before it can ask which of them the document fills.
+
+    ``holds`` names, per property that takes an object, what that object
+    carries. A property taking a reference is annotated with the entities it
+    could reach and a property taking an object was annotated with nothing,
+    so the step chose between a described name and a bare one: offered
+    `supply`, which holds the thing and how much of it, beside
+    `recipeIngredient`, which holds a list, it took the name that reads like
+    the document two times in three.
 
     ``points_at`` names, per node-valued property, the planned entities its
     range admits. The step otherwise chooses on the name alone and picks the
@@ -415,15 +424,18 @@ def build_property_messages(
     """
     described = request.property_text or {}
     reach = points_at or {}
+    carried = holds or {}
 
     def _line(name: str) -> str:
         text = f"  {name}: {described[name]}" if name in described else f"  {name}"
+        if name in carried:
+            return f"{text} (holds an object with {', '.join(carried[name])})"
         if name not in reach:
             return text
         targets = ", ".join(reach[name])
         return f"{text} (points at {targets})" if targets else f"{text} (points at nothing in this plan)"
 
-    if described or reach:
+    if described or reach or carried:
         # One line per property, because a comment does not fit beside a name
         # and the step is choosing between them rather than scanning a list.
         lines: list[str] = []

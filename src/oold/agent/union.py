@@ -38,7 +38,7 @@ def branch_for(
     """
     branch: dict[str, Any] = {
         "type": "object",
-        "properties": {discriminator: {"const": identifier}, **properties},
+        "properties": {discriminator: {"type": "string", "const": identifier}, **properties},
     }
     names = (discriminator, *required)
     branch["required"] = list(dict.fromkeys(names))
@@ -139,6 +139,7 @@ def hierarchy_union(
     *,
     discriminator: str = "type",
     concrete: Collection[str] | None = None,
+    required: Collection[str] = (),
 ) -> dict[str, Any]:
     """A union over classes that inherit, stated once each.
 
@@ -188,9 +189,17 @@ def hierarchy_union(
                 "type": "object",
                 "properties": {
                     **_inherited_properties(name, branches, parents),
-                    discriminator: {"const": name},
+                    discriminator: {"type": "string", "const": name},
                 },
-                "required": [discriminator],
+                # Per arm, because a name is only requirable where the arm
+                # declares it. Required at the union instead, every class
+                # would owe every other class's properties.
+                "required": list(
+                    dict.fromkeys([
+                        discriminator,
+                        *(n for n in required if n in _inherited_properties(name, branches, parents)),
+                    ])
+                ),
             }
             for name in offered
         ]

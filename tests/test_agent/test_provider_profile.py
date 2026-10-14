@@ -140,15 +140,19 @@ class TestRequiredAndAdditional:
         prepared, _ = prepare(CONSTRAINED, profile_for("google"))
         assert "additionalProperties" not in prepared
 
-    def test_anthropic_caps_optional_properties_at_24(self):
+    def test_anthropic_caps_optional_properties(self):
+        """Measured at 16: 72 required plus one optional compiles, none
+        required plus seventeen does not. An optional property compiles as a
+        choice and a required one does not, so the two have separate
+        ceilings and this is the far lower of them."""
         wide = {
             "type": "object",
             "properties": {f"p{i}": {"type": "string"} for i in range(40)},
             "required": [],
         }
         prepared, report = prepare(wide, profile_for("anthropic"))
-        assert len(prepared["properties"]) == 24
-        assert report.dropped["optional-property-overflow"] == 16
+        assert len(prepared["properties"]) == 16
+        assert report.dropped["optional-property-overflow"] == 24
 
 
 class TestGrounding:

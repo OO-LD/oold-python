@@ -303,3 +303,53 @@ class TestADeploymentThatAnswersWithNothing:
 
         client = LangChainClient(self._Empty(), model="m")
         assert client._answered.__doc__ is not None
+
+
+class TestHowTheGrammarIsAskedFor:
+    """`ChatAnthropic.with_structured_output` takes no `strict`.
+
+    Its signature ends in `**kwargs` the docstring calls ignored, and it
+    defaults to `method="function_calling"`, which forces a tool call and
+    leaves the tool's input unconstrained. The arms named for a decode
+    constraint were recording cells that never had one.
+    """
+
+    class _Anthropic:
+        __module__ = "langchain_anthropic.chat_models"
+
+        def __init__(self):
+            self.asked = None
+
+        def with_structured_output(self, schema, **kwargs):
+            self.asked = kwargs
+            raise AssertionError("stop here")
+
+    class _OpenAI(_Anthropic):
+        __module__ = "langchain_openai.chat_models.base"
+
+    def _asked(self, llm, strict):
+        import pytest
+
+        from oold.agent.client import Message
+        from oold.agent.langchain_client import LangChainClient
+
+        client = LangChainClient(llm, model="m")
+        with pytest.raises(AssertionError):
+            client.invoke([Message(role="user", content="d")], response_format={"title": "T"}, strict=strict)
+        return llm.asked
+
+    def test_anthropic_is_asked_for_its_constrained_path(self):
+        assert self._asked(self._Anthropic(), True)["method"] == "json_schema"
+
+    def test_anthropic_without_a_constraint_keeps_the_default(self):
+        asked = self._asked(self._Anthropic(), False)
+        assert "method" not in asked
+
+    def test_strict_is_never_sent_to_anthropic_where_it_is_ignored(self):
+        assert "strict" not in self._asked(self._Anthropic(), True)
+
+    def test_another_provider_still_gets_strict(self):
+        assert self._asked(self._OpenAI(), True)["strict"] is True
+
+    def test_another_provider_unconstrained_sends_none(self):
+        assert self._asked(self._OpenAI(), False)["strict"] is None

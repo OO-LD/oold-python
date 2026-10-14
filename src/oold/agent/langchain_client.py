@@ -120,9 +120,34 @@ class LangChainClient:
         builds a client has nothing to remember. Anthropic is the one that
         needs telling; the others cache a repeated prefix on their own.
         """
-        if not self.cache_prefix:
-            return False
+        return self.cache_prefix and self._is_anthropic()
+
+    def _is_anthropic(self) -> bool:
         return "anthropic" in type(self._llm).__module__.lower()
+
+    def _binding(self, strict: bool) -> dict[str, Any]:
+        """How to ask this provider for the grammar the arm wants.
+
+        ``ChatAnthropic.with_structured_output`` takes no ``strict`` and says
+        so: its signature ends in ``**kwargs`` the docstring calls ignored, so
+        asking for a constraint there changes nothing. It defaults to
+        ``method="function_calling"``, which binds ``tool_choice`` to force a
+        tool call and leaves the tool's input unconstrained. Only
+        ``method="json_schema"`` binds ``output_config``, which is the
+        constrained decoding the strict arms are named for.
+
+        Seen on claude-sonnet-5: an extract call whose ``id`` slot was pinned
+        to one planned key answered with six more, and the plan step answered
+        with its array of entities inside a JSON string. Neither is reachable
+        under a grammar, and both were recorded under an arm that said one was
+        in force.
+
+        Left alone for every other provider, where ``strict`` is the knob and
+        the default method is already the right one.
+        """
+        if self._is_anthropic():
+            return {"method": "json_schema"} if strict else {}
+        return {"strict": strict or None}
 
     def invoke(
         self,
@@ -138,9 +163,9 @@ class LangChainClient:
         if response_format is not None:
             # strict=False sends the schema and applies no grammar, which is
             # the default and was never set. An arm that asked for a decode
-            # constraint got a hint; 589 recorded cells answered outside an
+            # constraint got a hint, and recorded cells answered outside an
             # enum the arm had pinned.
-            structured = llm.with_structured_output(response_format, include_raw=True, strict=strict or None)
+            structured = llm.with_structured_output(response_format, include_raw=True, **self._binding(strict))
             result = self._answered(structured, turns)
             raw = result.get("raw") if isinstance(result, dict) else None
             parsing_error = result.get("parsing_error") if isinstance(result, dict) else None

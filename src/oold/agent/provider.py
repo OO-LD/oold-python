@@ -116,8 +116,32 @@ class ProviderProfile:
     requires_all_properties_required: bool = False
     requires_additional_properties_false: bool = False
     max_optional_properties: int | None = None
+    """How many properties one object may leave optional.
+
+    Measured, not documented. Anthropic compiles a required property cheaply
+    and an optional one as a choice, so the two have separate ceilings and
+    the optional one is far lower: 72 required plus 1 optional compiles, 0
+    required plus 17 does not. It is also a different refusal, `Schema is too
+    complex.` against `The compiled grammar is too large.`"""
+    max_enumerated_slots: int | None = None
+    """How many enumerated property slots one request may carry.
+
+    Measured on the property step, where the answer is one enumeration per
+    entity: with 5 names per entity 64 entities compile, with 20 names 35,
+    with 62 names 12 and with 133 names 7. The product is what the compiler
+    charges for, not either side of it, so a caller sizing a request divides
+    this by the names it offers each entity."""
     max_recursion_depth: int = 4
     """Where to cut a cycle when the provider cannot express one."""
+    string_formats: frozenset[str] | None = None
+    """Which ``format`` values survive, where the provider names a set.
+
+    ``None`` keeps every one. Supporting the keyword is not the same as
+    supporting its values: OpenAI accepts ``format`` and rejects the request
+    outright for one it does not implement, and a link slot carrying
+    ``iri-reference`` is how every schema.org class names another, so the
+    whole corpus was unrunnable under a decode constraint rather than
+    degraded."""
 
     def accepts(self, keyword: str) -> bool:
         if keyword in ("allOf", "oneOf", "not"):
@@ -148,6 +172,17 @@ PROFILES: dict[str, ProviderProfile] = {
         supports_string_constraints=True,
         requires_all_properties_required=True,
         requires_additional_properties_false=True,
+        string_formats=frozenset({
+            "date-time",
+            "time",
+            "date",
+            "duration",
+            "email",
+            "hostname",
+            "ipv4",
+            "ipv6",
+            "uuid",
+        }),
     ),
     "anthropic": ProviderProfile(
         name="anthropic",
@@ -157,7 +192,8 @@ PROFILES: dict[str, ProviderProfile] = {
         supports_string_constraints=False,
         requires_all_properties_required=False,
         requires_additional_properties_false=True,
-        max_optional_properties=24,
+        max_optional_properties=16,
+        max_enumerated_slots=700,
     ),
     "google": ProviderProfile(
         name="google",
@@ -333,6 +369,12 @@ def prepare(
                 report.constraints_described += 1
                 report._note(keyword)
 
+        if profile.string_formats is not None and node.get("format") not in (None, *profile.string_formats):
+            _describe_constraint(node, "format")
+            node.pop("format")
+            report.constraints_described += 1
+            report._note("format-value")
+
         if not grounding:
             for keyword in _SEMANTIC_KEYWORDS:
                 if keyword in node:
@@ -340,7 +382,16 @@ def prepare(
                     report.semantics_dropped += 1
                     report._note(keyword)
 
-        for keyword in ("properties", "items", "prefixItems"):
+        # Each property's subschema on its own. Walking the map itself would
+        # read its keys as keywords, and schema.org declares properties named
+        # `pattern`, `description` and `format`: `pattern` was taken for the
+        # string constraint, folded into `description`, and the property
+        # actually called `description` came out as the text of its own
+        # schema. Invisible while property names only appeared inside an
+        # `enum`, and corrupting as soon as they became keys.
+        if isinstance(node.get("properties"), dict):
+            node["properties"] = {name: walk(slot, seen, depth) for name, slot in node["properties"].items()}
+        for keyword in ("items", "prefixItems"):
             if keyword in node:
                 node[keyword] = walk(node[keyword], seen, depth)
         for key, value in list(node.items()):

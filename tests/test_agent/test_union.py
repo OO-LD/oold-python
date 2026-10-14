@@ -338,3 +338,36 @@ class TestAUnionOverClassesThatInherit:
     def test_offering_no_concrete_class_is_refused(self):
         with pytest.raises(ValueError, match="admit nothing"):
             self.built(concrete=["Nonesuch"])
+
+
+class TestTheDiscriminatorDeclaresItsType:
+    """OpenAI's structured-output subset rejects a subschema with no `type`.
+
+    A `const` alone is valid JSON Schema and the provider refuses the whole
+    request for it, so every class in the union has to say it is a string.
+    """
+
+    def _arms(self, built):
+        return built["properties"]["entities"]["items"]["anyOf"]
+
+    def test_a_branch_discriminator_is_typed(self):
+        from oold.agent.union import branch_for
+
+        branch = branch_for("Recipe", {"name": {"type": "string"}})
+        assert branch["properties"]["type"] == {"type": "string", "const": "Recipe"}
+
+    def test_no_subschema_carries_a_bare_const(self):
+        from oold.agent.union import branch_for
+
+        branch = branch_for("Recipe", {})
+
+        def bare(node):
+            if isinstance(node, dict):
+                if ("const" in node or "enum" in node) and "type" not in node:
+                    return True
+                return any(bare(v) for v in node.values())
+            if isinstance(node, list):
+                return any(bare(v) for v in node)
+            return False
+
+        assert not bare(branch)

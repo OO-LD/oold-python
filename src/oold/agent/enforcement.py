@@ -10,6 +10,8 @@ candidate causes.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal
@@ -97,6 +99,30 @@ class OutputForm(str, Enum):
 
     PROSE = "prose"
     JSON = "json"
+
+
+_PROPERTY_LINE = re.compile(r"^ {2}([A-Za-z_][A-Za-z0-9_]*) \(")
+
+
+def _entry_limited_to(entry: str, keep: set[str]) -> str:
+    """One catalogue entry with the property lines outside ``keep`` removed.
+
+    A dropped property takes its own block with it. An entry writes what a
+    nested object carries as deeper-indented lines under the property holding
+    it, and leaving those behind describes an object the call can no longer
+    write anywhere.
+    """
+    lines: list[str] = []
+    dropping = False
+    for line in entry.splitlines():
+        found = _PROPERTY_LINE.match(line)
+        if found is not None:
+            dropping = found.group(1) not in keep
+        elif not line.startswith("   "):
+            dropping = False
+        if not dropping:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -238,6 +264,32 @@ class Enforcement:
         described = dict(zip(self.catalogue, self.catalogue_text, strict=False))
         kept = tuple(described[path] for path in paths if path in described)
         return replace(self, catalogue=paths, catalogue_text=kept or None)
+
+    def with_properties(self, names: Collection[str]) -> Enforcement:
+        """The rendered entries narrowed to the properties a call may fill.
+
+        The fill call's grammar carries what the property step chose and
+        nothing else. An entry still listing the rest describes the class the
+        model is not being asked about: a recipe extract was shown
+        ``cookingMethod``, ``cookTime``, ``recipeCategory`` and
+        ``recipeCuisine``, none of them in its grammar, and not shown
+        ``name``, ``author`` or ``hasPart``, all three of which were. The
+        entry and the schema disagreed in both directions at once.
+
+        A property line is a name at the entry's own indent followed by a
+        parenthesised reading. Anything indented further belongs to the
+        property above it, which is how an entry writes what a nested object
+        carries, and goes or stays with it. Everything else, the heading, the
+        description, what the class extends, stays: those say what the class
+        is, not what this call may write.
+        """
+        if self.catalogue_text is None:
+            return self
+        keep = set(names)
+        return replace(
+            self,
+            catalogue_text=tuple(_entry_limited_to(entry, keep) for entry in self.catalogue_text),
+        )
 
     def with_units(self, units: tuple[str, ...] | None) -> Enforcement:
         """The same condition over a different unit enumeration."""

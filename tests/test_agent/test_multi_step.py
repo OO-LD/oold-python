@@ -12,6 +12,7 @@ that answers with the schema instead of a plan, which is asked again here.
 """
 
 import json
+import threading
 from dataclasses import replace
 
 import pytest
@@ -107,8 +108,91 @@ UNION_PLAN = [
 branches and a profile that refuses ``anyOf`` has something to lose."""
 
 
+def extract_format(client):
+    """The response format of the one extract call, whichever call it was."""
+    return next(fmt for fmt in client.formats if _is_keyed(fmt))
+
+
+def extract_system(client):
+    """The system message the extract call was sent."""
+    where = next(i for i, fmt in enumerate(client.formats) if _is_keyed(fmt))
+    return client.messages[where][0].content
+
+
+def fillable_formats(client):
+    """Every property call's response format, one per class the plan placed."""
+    return [fmt for fmt in client.formats if _is_fillable(fmt)]
+
+
+def fillable_user(client, where=0):
+    """The document as one property call received it."""
+    found = [i for i, fmt in enumerate(client.formats) if _is_fillable(fmt)]
+    return client.messages[found[where]][1].content
+
+
+def extract_user(client):
+    """The document as the extract call received it."""
+    where = next(i for i, fmt in enumerate(client.formats) if _is_keyed(fmt))
+    return client.messages[where][1].content
+
+
+def offered_properties(client):
+    """What every property call offered, merged. One call per class now, so
+    a test asking what the step was offered means all of them."""
+    merged = {}
+    for fmt in fillable_formats(client):
+        merged.update(enums_of(fmt))
+    return merged
+
+
+def fillable_system(client, where=0):
+    """The system message one property call was sent.
+
+    Found by the prompt, not the schema: an unconstrained run sends none."""
+    found = [i for i, turns in enumerate(client.messages) if _asks_for_properties(turns)]
+    return client.messages[found[where]][0].content
+
+
+def _is_fillable(response_format) -> bool:
+    """Whether this call is the property step asking about some entities."""
+    return "fillable" in ((response_format or {}).get("properties") or {})
+
+
+def _asks_for_properties(messages) -> bool:
+    """Whether this is the property step, read from the prompt.
+
+    Needed because an unconstrained run sends no schema to recognise it by."""
+    return bool(messages) and "which of its own properties" in messages[0].content
+
+
+def _only_asked(fillable, response_format, messages=None) -> dict:
+    """The fixture's answer narrowed to the entities one call asks about."""
+    inner = fillable.get("fillable", fillable)
+    if response_format is not None:
+        asked = set(response_format["properties"]["fillable"].get("properties") or {})
+    else:
+        listed = messages[0].content if messages else ""
+        asked = {key for key in inner if f"\n{key} (" in listed}
+    return {"fillable": {key: value for key, value in inner.items() if key in asked}}
+
+
+def _is_keyed(response_format) -> bool:
+    """Whether the extract call asked for one key per planned entity."""
+    properties = (response_format or {}).get("properties") or {}
+    return bool(properties) and not {"entities", "fillable"} & set(properties)
+
+
+def _keyed(group) -> dict:
+    """An entity list rewritten as the keyed answer the schema asks for."""
+    answer = {}
+    for entity in group:
+        body = {key: value for key, value in entity.items() if key not in ("id", "@id", "entity_id", "key")}
+        answer[entity.get("id")] = body
+    return answer
+
+
 class MultiStepClient:
-    """Answers the detect step, the property step, then one call per group."""
+    """Answers the detect step, the property step, then the extract call."""
 
     model = "stepper"
 
@@ -120,16 +204,31 @@ class MultiStepClient:
         self.formats: list = []
         self.messages: list = []
         self.calls = 0
+        self._lock = threading.Lock()
 
     def invoke(self, messages, *, response_format=None, strict=False) -> ChatResponse:
-        self.calls += 1
-        self.formats.append(response_format)
-        self.messages.append(list(messages))
+        # Locked because the property step fans out one call per class and
+        # runs them together.
+        with self._lock:
+            self.calls += 1
+            self.formats.append(response_format)
+            self.messages.append(list(messages))
         if self.detects:
-            payload = self.detects.pop(0)
-        elif not self.asked_properties:
+            with self._lock:
+                payload = self.detects.pop(0)
+        elif _is_fillable(response_format) or _asks_for_properties(messages):
             self.asked_properties = True
-            payload = self.fillable
+            payload = _only_asked(self.fillable, response_format, messages)
+        elif _is_keyed(response_format):
+            # One extract call for the whole plan, so every group answers at
+            # once rather than a call each. Narrowed to the keys this call
+            # carries, because a provider that will not compile the batch
+            # gets it split and each half must answer only its own.
+            asked = set((response_format or {}).get("properties") or {})
+            everything = [entity for group in self.answers for entity in group]
+            payload = _keyed([e for e in everything if not asked or e.get("id") in asked])
+            if not asked:
+                self.answers = []
         else:
             payload = {"entities": self.answers.pop(0) if self.answers else []}
         return ChatResponse(
@@ -160,9 +259,22 @@ def request(ranges=RANGES):
     )
 
 
-def items_of(response_format):
-    """The entity shape an extract call was sent, union or object."""
-    return response_format["properties"]["entities"]["items"]
+def items_of(response_format, key=None):
+    """The entity shape an extract call was sent.
+
+    The keyed shape holds one definition per class, reached from the key the
+    entity was planned under, so there is no single shape to return and the
+    first definition is the one a test asking for "the" shape means.
+    """
+    properties = response_format["properties"]
+    if "entities" in properties:
+        return properties["entities"]["items"]
+    defs = response_format["$defs"]
+    if key is not None:
+        reference = properties[key]
+        reference = reference["anyOf"][0] if "anyOf" in reference else reference
+        return defs[reference["$ref"].rsplit("/", 1)[-1]]
+    return next(iter(defs.values()))
 
 
 def targets_of(slot):
@@ -170,22 +282,39 @@ def targets_of(slot):
     return [value for value in slot["enum"] if value is not None]
 
 
+def items_for(response_format, key="e1"):
+    """The answer shape one entity was offered, through its shared definition."""
+    slot = response_format["properties"]["fillable"]["properties"][key]
+    if "$ref" in slot:
+        slot = response_format["$defs"][slot["$ref"].rsplit("/", 1)[-1]]
+    return slot["items"]
+
+
 def enums_of(response_format):
     """The property enumeration each entity was offered, per entity."""
     offered = response_format["properties"]["fillable"]["properties"]
-    return {key: slot["items"]["enum"] for key, slot in offered.items()}
+    return {key: items_for(response_format, key)["enum"] for key in offered}
 
 
 def _sentence_about_several_values(content):
     """The one sentence of an extract prompt that allows several values."""
-    return next(part for part in content.split(". ") if "more than one value" in part)
+    import re
+
+    for part in re.split(r"(?<=\.)\s", content):
+        if "more than one value" in part:
+            return part
+    raise AssertionError("the prompt says nothing about several values")
 
 
 class TestTheCallsItMakes:
-    def test_one_detect_one_property_call_and_one_extract_per_group(self):
+    def test_one_detect_then_a_call_per_class_for_the_last_two_steps(self):
+        """Two classes on the plan, so the property step and the extract step
+        each fan out once per class. Entities of a class share its
+        definitions and entities of different classes do not, so one request
+        for the whole plan carries every class's grammar at once."""
         client = MultiStepClient()
         agent(client).run(request())
-        assert client.calls == 4
+        assert client.calls == 5
 
     def test_the_steps_are_named_apart_in_the_log(self):
         """Per-step tokens are the only way to cost the orchestration, and the
@@ -194,6 +323,7 @@ class TestTheCallsItMakes:
         assert [c["step"] for c in result.calls.describe()["calls"]] == [
             "detect",
             "properties",
+            "properties",
             "extract",
             "extract",
         ]
@@ -201,7 +331,7 @@ class TestTheCallsItMakes:
     def test_tokens_are_attributed_to_the_step_that_spent_them(self):
         by_step = agent(MultiStepClient()).run(request()).calls.by_step()
         assert by_step["detect"].input_tokens == 100
-        assert by_step["properties"].input_tokens == 100
+        assert by_step["properties"].input_tokens == 200
         assert by_step["extract"].input_tokens == 200
 
     def test_entities_that_agree_on_class_and_properties_share_an_extract_call(self):
@@ -216,10 +346,10 @@ class TestTheCallsItMakes:
         agent(client).run(request())
         assert client.calls == 3
 
-    def test_entities_that_chose_different_properties_do_not(self):
-        """Entities sharing a call share the schema that call is sent, so two
-        that chose different properties can no more share one than two that
-        shortlisted different classes."""
+    def test_entities_that_chose_different_properties_get_their_own_definition(self):
+        """They still cannot share a schema, and they no longer need their
+        own call to avoid it: the key reaches a definition holding exactly
+        what that entity was asked for."""
         client = MultiStepClient(
             plan=[
                 {"candidates": ["Person"], "mention": "Ada"},
@@ -229,7 +359,10 @@ class TestTheCallsItMakes:
             answers=[[{"id": "e1", "type": "Person"}], [{"id": "e2", "type": "Person"}]],
         )
         agent(client).run(request())
-        assert client.calls == 4
+        assert client.calls == 3
+        shape = extract_format(client)
+        assert set(items_of(shape, "e1")["properties"]) == {"type", "name"}
+        assert set(items_of(shape, "e2")["properties"]) == {"type", "name", "jobTitle"}
 
     def test_a_plan_that_placed_nothing_stops_before_the_property_call(self):
         client = MultiStepClient(plan=[{"candidates": [], "mention": "Ada"}])
@@ -250,45 +383,58 @@ class TestThePerEntityPropertyEnum:
         return client
 
     def test_the_property_schema_carries_one_array_per_entity(self):
-        assert sorted(enums_of(self.sent().formats[1])) == ["e1", "e2"]
+        assert sorted(offered_properties(self.sent())) == ["e1", "e2"]
 
     def test_the_enum_holds_only_that_entity_s_own_properties(self):
         """The direct analogue of closing the class slot. Pooling every
         entity's properties into one enumeration would let one entity be given
         another's property, which is the thing a per-entity enumeration is
         for."""
-        offered = enums_of(self.sent().formats[1])
+        offered = offered_properties(self.sent())
         assert offered["e1"] == ["name", "jobTitle", "worksFor"]
         assert offered["e2"] == ["name", "legalName"]
 
     def test_a_property_another_entity_s_class_declares_is_absent(self):
-        offered = enums_of(self.sent().formats[1])
+        offered = offered_properties(self.sent())
         assert "jobTitle" not in offered["e2"]
         assert "legalName" not in offered["e1"]
 
     def test_an_inherited_property_is_offered(self):
         """`name` is declared on Thing, and Person and Organization both carry
         it, so a union over the shortlist has to walk the ancestry."""
-        assert "name" in enums_of(self.sent().formats[1])["e1"]
+        assert "name" in offered_properties(self.sent())["e1"]
 
     def test_a_shortlist_offers_the_union_of_its_classes_properties(self):
         """The extract step has not committed to one class yet, and offering
         only the first would rule out a value the second may well state."""
         client = MultiStepClient(plan=UNION_PLAN, fillable={"fillable": {"e1": ["name"], "e2": ["name"]}})
         agent(client).run(request())
-        assert enums_of(client.formats[1])["e1"] == ["name", "jobTitle", "isbn", "worksFor", "author"]
+        assert enums_of(fillable_formats(client)[0])["e1"] == ["name", "jobTitle", "isbn", "worksFor", "author"]
 
     def test_the_property_schema_carries_a_title(self):
         """LangChain rejects a response format without one, and every cell of
         the arm then fails without saying why."""
-        assert self.sent().formats[1]["title"] == "FillableProperties"
+        assert fillable_formats(self.sent())[0]["title"] == "FillableProperties"
 
     def test_the_prompt_names_each_entity_with_its_class_and_its_properties(self):
-        content = self.sent().messages[1][0].content
-        assert 'e1 ("Ada"), Person: name, jobTitle, worksFor' in content
+        content = fillable_system(self.sent())
+        assert 'e1 ("Ada"), Person:' in content
+        for name in ("name", "jobTitle", "worksFor"):
+            assert f"\n  {name}" in content, name
+
+    def test_a_link_says_which_planned_entities_its_range_admits(self):
+        """Chosen on the name alone, the step picks the property that reads
+        like the document rather than the one whose range holds the plan, and
+        the fill step then pins it to entities the page never meant."""
+        content = fillable_system(self.sent())
+        assert "worksFor (points at e2)" in content
+
+    def test_a_literal_is_left_unannotated(self):
+        content = fillable_system(self.sent())
+        assert "name (points at" not in content
 
     def test_the_property_step_reads_the_whole_document(self):
-        assert self.sent().messages[1][1].content == DOCUMENT
+        assert fillable_user(self.sent()) == DOCUMENT
 
     def test_the_chosen_properties_are_recorded_per_entity(self):
         """So a failure stays attributable to a step. Without it, never
@@ -322,22 +468,22 @@ class TestWhatTheExtractStepIsGiven:
         return client
 
     def test_the_extract_step_sees_the_whole_document_again(self):
-        assert self.sent().messages[2][1].content == DOCUMENT
+        assert extract_user(self.sent()) == DOCUMENT
 
     def test_the_prompt_names_the_entities_it_is_for_by_id(self):
-        assert 'e1 ("Ada")' in self.sent().messages[2][0].content
+        assert 'e1 ("Ada")' in extract_system(self.sent())
 
     def test_the_prompt_names_the_properties_to_fill(self):
         """Named even though the schema already carries only them, as the ids
         are named even though the id slot is already enumerated."""
-        assert "Report only these properties for them: name, worksFor." in self.sent().messages[2][0].content
+        assert 'e1 ("Ada"): name, worksFor' in extract_system(self.sent())
 
     def test_the_schema_carries_the_chosen_properties(self):
-        assert "worksFor" in items_of(self.sent().formats[2])["properties"]
+        assert "worksFor" in items_of(extract_format(self.sent()))["properties"]
 
     def test_a_property_the_step_left_out_is_gone_from_the_schema(self):
         """Closing the property slot, which is what the step is for."""
-        offered = items_of(self.sent().formats[2])["properties"]
+        offered = items_of(extract_format(self.sent()))["properties"]
         assert "jobTitle" not in offered
         assert "legalName" not in offered
 
@@ -345,7 +491,7 @@ class TestWhatTheExtractStepIsGiven:
         """Dropping it leaves a name in `required` with nothing to satisfy it,
         and a subset that rewrites `required` from `properties` would instead
         make the answer legal without it."""
-        assert "type" in items_of(self.sent().formats[2])["properties"]
+        assert "type" in items_of(extract_format(self.sent()))["properties"]
 
     def test_an_entity_the_step_left_empty_is_asked_for_its_class_alone(self):
         """What the step said. Restoring the slots behind its back would hide a
@@ -359,30 +505,30 @@ class TestWhatTheExtractStepIsGiven:
             answers=[[{"id": "e1", "type": "Person"}]],
         )
         agent(client).run(request())
-        assert sorted(items_of(client.formats[2])["properties"]) == ["id", "type"]
-        assert "no property value" in client.messages[2][0].content
+        assert sorted(items_of(extract_format(client))["properties"]) == ["type"]
+        assert "no property value" in extract_system(client)
 
     def test_an_open_condition_keeps_the_schema_whole(self):
         """The same two calls, with the answer advisory instead of binding. A
         property the step missed can still be answered, which is the claim the
         closed condition is measured against."""
         client = self.sent(close_properties=False)
-        assert "jobTitle" in items_of(client.formats[2])["properties"]
+        assert "jobTitle" in items_of(extract_format(client))["properties"]
 
     def test_an_open_condition_still_names_the_properties(self):
-        assert "Report only these properties" in self.sent(close_properties=False).messages[2][0].content
+        assert "Report only these properties" in extract_system(self.sent(close_properties=False))
 
     def test_the_prompt_says_a_property_may_hold_more_than_one_value(self):
         """The answer shape declares every slot as an array, so the shape
         permits several and only the wording was silent. Told nothing, models
         answer with the first value alone."""
-        content = self.sent().messages[2][0].content
+        content = extract_system(self.sent())
         assert "Where the document states more than one value for a property, give every one of them." in content
 
     def test_it_says_neither_which_property_nor_how_many_values(self):
         """How many values a document states is part of what is being
         measured, and a count named for one property would answer it."""
-        sentence = _sentence_about_several_values(self.sent().messages[2][0].content)
+        sentence = _sentence_about_several_values(extract_system(self.sent()))
         assert not any(character.isdigit() for character in sentence)
         assert not any(name in sentence for name in ("name", "worksFor", "jobTitle", "isbn"))
 
@@ -393,18 +539,24 @@ class TestTheIdSlot:
         agent(client).run(request())
         return client
 
-    def test_an_extract_call_is_pinned_to_the_ids_it_is_for(self):
-        client = self.sent()
-        assert items_of(client.formats[2])["properties"]["id"]["enum"] == ["e1"]
-        assert items_of(client.formats[3])["properties"]["id"]["enum"] == ["e2"]
+    def test_the_answer_is_keyed_by_the_ids_the_plan_issued(self):
+        """There is no id slot to pin. The key is the id, so an answer cannot
+        be filed under one the plan never handed out, and the shape that had
+        an id slot was answering under six it had not been asked about."""
+        shapes = [fmt for fmt in self.sent().formats if _is_keyed(fmt)]
+        assert sorted(key for shape in shapes for key in shape["properties"]) == ["e1", "e2"]
+        assert all(shape["required"] == list(shape["properties"]) for shape in shapes)
 
-    def test_the_id_is_required(self):
-        assert "id" in items_of(self.sent().formats[2])["required"]
+    def test_no_definition_carries_an_id_slot(self):
+        shape = extract_format(self.sent())
+        assert all("id" not in definition["properties"] for definition in shape["$defs"].values())
 
-    def test_the_id_survives_the_property_trim(self):
-        """It was never offered to the property step, because it is how the
-        answer is joined back to the plan and not a value to fill."""
-        assert "id" in items_of(self.sent().formats[2])["properties"]
+    def test_each_key_reaches_its_own_class(self):
+        shapes = [fmt for fmt in self.sent().formats if _is_keyed(fmt)]
+        found = {
+            key: items_of(shape, key)["properties"]["type"]["const"] for shape in shapes for key in shape["properties"]
+        }
+        assert found == {"e1": "Person", "e2": "Organization"}
 
 
 class TestPinningAReference:
@@ -414,10 +566,10 @@ class TestPinningAReference:
         return client
 
     def test_only_a_compatible_entity_is_offered(self):
-        assert targets_of(items_of(self.sent().formats[2])["properties"]["worksFor"]) == ["e2"]
+        assert targets_of(items_of(extract_format(self.sent()))["properties"]["worksFor"]) == ["e2"]
 
     def test_an_entity_whose_class_is_not_in_the_range_is_absent(self):
-        assert "e1" not in targets_of(items_of(self.sent().formats[2])["properties"]["worksFor"])
+        assert "e1" not in targets_of(items_of(extract_format(self.sent()))["properties"]["worksFor"])
 
     def test_a_reference_the_property_step_left_out_is_not_reported_as_left_open(self):
         """A slot that is not offered is not a slot left open. The property
@@ -425,7 +577,7 @@ class TestPinningAReference:
         limit removing it."""
         client = MultiStepClient(fillable={"fillable": {"e1": ["name"], "e2": ["name"]}})
         result = agent(client).run(request())
-        assert "worksFor" not in items_of(client.formats[2])["properties"]
+        assert "worksFor" not in items_of(extract_format(client))["properties"]
         assert result.unpinned == []
 
     def test_a_range_no_planned_entity_fits_is_recorded_as_left_open(self):
@@ -440,7 +592,7 @@ class TestPinningAReference:
     def test_an_unconstrained_arm_pins_no_reference(self):
         client = MultiStepClient()
         agent(client, name="schema-dump-catalog-not-enforced-gated").run(request())
-        assert client.formats[2] is None
+        assert all(fmt is None for fmt in client.formats)
 
 
 class TestTheLinkSurvives:
@@ -484,39 +636,37 @@ class TestWhatEachProviderGets:
             answers=[[{"id": "e1", "type": "Person", "worksFor": "e2"}], [{"id": "e2", "type": "Organization"}]],
         )
         result = agent(client, name="schema-dump-catalog-enforced", profile=profile).run(request())
-        return items_of(client.formats[2]), result.degradation
+        return items_of(extract_format(client)), result.degradation
 
-    def test_a_profile_that_takes_anyof_keeps_the_union_and_the_pin(self):
+    def test_the_definition_keeps_the_pin(self):
         items, degradation = self.sent("openai")
-        branch = next(b for b in items["anyOf"] if "worksFor" in b["properties"])
-        assert targets_of(branch["properties"]["worksFor"]) == ["e2"]
+        assert targets_of(items["properties"]["worksFor"]) == ["e2"]
         assert degradation.dropped.get("anyOf") is None
 
-    def test_the_branches_are_trimmed_with_the_answer_shape(self):
-        """A branch still declaring a property the shape no longer carries
-        would put it back on the union arm alone, and the difference between
-        the arms would be a difference in what each was asked for."""
+    def test_the_definition_is_trimmed_with_the_answer_shape(self):
+        """A definition still declaring a property the shape no longer
+        carries would ask for something the step did not choose."""
         items, _ = self.sent("openai")
-        assert all("isbn" not in branch["properties"] for branch in items["anyOf"])
+        assert "isbn" not in items["properties"]
 
-    def test_the_pinned_id_reaches_every_branch(self):
+    def test_every_definition_names_the_class_it_is_for(self):
+        """What the union's discriminator did, done by the key instead."""
         items, _ = self.sent("openai")
-        assert all(targets_of(branch["properties"]["id"]) == ["e1"] for branch in items["anyOf"])
+        assert items["properties"]["type"]["const"]
 
-    def test_a_profile_that_refuses_anyof_still_gets_the_pin(self):
-        items, _ = self.sent("anthropic")
+    def test_a_profile_that_refuses_anyof_loses_nothing_here(self):
+        """The union was the one thing this step asked that profile for and
+        could not have. The key settles the class, so there is no choice to
+        flatten and the two profiles are sent the same shape."""
+        items, degradation = self.sent("anthropic")
         assert "anyOf" not in items
         assert targets_of(items["properties"]["worksFor"]) == ["e2"]
+        assert degradation.dropped.get("anyOf") is None
 
-    def test_refusing_anyof_is_recorded_as_a_loss(self):
-        _, degradation = self.sent("anthropic")
-        assert degradation.dropped.get("anyOf") == 1
-        assert degradation.fidelity < 1.0
-
-    def test_the_two_profiles_report_different_fidelity(self):
-        _, keeps = self.sent("openai")
-        _, loses = self.sent("anthropic")
-        assert loses.fidelity < keeps.fidelity
+    def test_the_two_profiles_now_report_the_same_fidelity(self):
+        _, openai = self.sent("openai")
+        _, anthropic = self.sent("anthropic")
+        assert anthropic.fidelity == openai.fidelity == 1.0
 
 
 class TestAskingAgain:
@@ -554,7 +704,7 @@ class TestAskingAgain:
     def test_a_usable_answer_is_not_asked_again(self):
         client = MultiStepClient()
         agent(client).run(request())
-        assert client.calls == 4
+        assert client.calls == 5
 
     def test_an_answer_under_an_undeclared_wrapper_is_left_alone(self):
         """Naming a schema stopped one provider rejecting it and started
@@ -563,7 +713,7 @@ class TestAskingAgain:
         client = MultiStepClient(detects=[{"EntityCandidates": PLAN}])
         result = agent(client).run(request())
         assert result.selected == {"e1": ("Person",), "e2": ("Organization",)}
-        assert client.calls == 4
+        assert client.calls == 5
 
     def test_a_document_with_nothing_in_it_is_not_asked_again(self):
         """An answer that validates and names no entity is a document with
@@ -648,7 +798,7 @@ class TestWhatItShares:
     def test_a_request_without_ranges_says_nothing_about_links(self):
         client = MultiStepClient()
         agent(client).run(request(ranges=None))
-        assert "points at" not in client.messages[2][0].content
+        assert "points at" not in extract_system(client)
 
 
 class TestWhatTheDocumentCalledIt:
@@ -711,12 +861,12 @@ class TestTheNameSlotAMentionKeeps:
         return client
 
     def test_a_mention_keeps_the_slot_the_property_step_left_out(self):
-        assert "name" in items_of(self.sent().formats[2])["properties"]
+        assert "name" in items_of(extract_format(self.sent()))["properties"]
 
     def test_it_keeps_nothing_else_the_step_left_out(self):
         """Closing the property slot is what the arm is measuring, so the rule
         reaches one slot and the step still decides the rest."""
-        offered = items_of(self.sent().formats[2])["properties"]
+        offered = items_of(extract_format(self.sent()))["properties"]
         assert "jobTitle" not in offered
 
     def test_the_result_names_the_entities_it_kept_it_for(self):
@@ -744,7 +894,7 @@ class TestTheNameSlotAMentionKeeps:
             answers=[[{"id": "e1", "type": "Person", "worksFor": "e2"}]],
         )
         result = agent(client).run(request())
-        assert "name" not in items_of(client.formats[2])["properties"]
+        assert "name" not in items_of(extract_format(client))["properties"]
         assert result.named == []
 
     def test_a_shortlist_that_admits_no_name_keeps_nothing(self):
@@ -754,17 +904,21 @@ class TestTheNameSlotAMentionKeeps:
         result = agent(client).run(replace(request(), parents=None))
         assert result.named == []
 
-    def test_the_rule_adds_nothing_to_the_required_list(self):
-        """The slot is kept, not demanded. "Jane works at ExampleCorp" states
-        an employment relation and not that Jane's name is Jane, and a model
-        declining the slot is right."""
-        assert "name" not in items_of(self.sent(profile="anthropic").formats[2])["required"]
+    def test_the_kept_slot_is_required_like_every_other(self):
+        """Whatever reaches the fill grammar is required, the mention-kept
+        slot included. The plan recorded what the document calls the entity,
+        so the slot has an answer, and a grammar that lets it be skipped is
+        the one the model takes: with only the class and id required,
+        claude-haiku-4-5 answered `{"type": "Recipe", "id": "e1"}` to a call
+        naming five properties."""
+        assert "name" in items_of(extract_format(self.sent(profile="anthropic")))["required"]
 
-    def test_a_subset_that_requires_everything_still_leaves_it_declinable(self):
-        """Where the profile rewrites `required` from `properties`, null is
-        how a model declines, and the kept slot is no worse off than one the
-        step chose."""
-        assert "null" in items_of(self.sent().formats[2])["properties"]["name"]["type"]
+    def test_nothing_the_step_left_out_is_demanded(self):
+        """Required follows the grammar, and the grammar follows the property
+        step. A slot neither chosen nor kept is in neither."""
+        shape = items_of(extract_format(self.sent(profile="anthropic")))
+        assert "jobTitle" not in shape["required"]
+        assert "jobTitle" not in shape["properties"]
 
     def test_an_answer_that_declines_it_is_kept_as_it_came(self):
         result = agent(MultiStepClient(fillable=self.DECLINED, answers=self.ANSWERS)).run(request())
@@ -773,7 +927,7 @@ class TestTheNameSlotAMentionKeeps:
     def test_the_prompt_names_it_among_the_properties_to_fill(self):
         """Named as every kept property is, because an arm that shows no
         schema still has to be told the slot is there."""
-        assert "Report only these properties for them: name, worksFor." in self.sent().messages[2][0].content
+        assert 'e1 ("Ada"): name, worksFor' in extract_system(self.sent())
 
     def test_two_entities_the_rule_separates_do_not_share_a_call(self):
         """Entities sharing a call share the schema that call is sent, so the
@@ -787,7 +941,9 @@ class TestTheNameSlotAMentionKeeps:
             answers=[[{"id": "e1", "type": "Person"}], [{"id": "e2", "type": "Person"}]],
         )
         agent(client).run(request())
-        assert client.calls == 4
+        assert client.calls == 3
+        shape = extract_format(client)
+        assert "name" in items_of(shape, "e1")["properties"]
 
     def test_the_record_is_serialisable(self):
         described = agent(MultiStepClient(fillable=self.DECLINED, answers=self.ANSWERS)).run(request()).describe()
@@ -944,8 +1100,7 @@ class TestReadingTheAnswer:
     def test_the_answer_is_names_alone(self):
         from oold.agent.prompts import property_schema
 
-        item = property_schema({"e1": ("name",)})["properties"]["fillable"]["properties"]["e1"]["items"]
-        assert item == {"type": "string", "enum": ["name"]}
+        assert items_for(property_schema({"e1": ("name",)})) == {"type": "string", "enum": ["name"]}
 
     def test_an_answer_carrying_a_quotation_is_still_read(self):
         client = MultiStepClient(detects=[])
@@ -974,15 +1129,12 @@ class TestAskingForTheWordsThatStateIt:
     def test_the_default_answer_is_names_alone(self):
         from oold.agent.prompts import property_schema
 
-        assert property_schema({"e1": ("name",)})["properties"]["fillable"]["properties"]["e1"]["items"] == {
-            "type": "string",
-            "enum": ["name"],
-        }
+        assert items_for(property_schema({"e1": ("name",)})) == {"type": "string", "enum": ["name"]}
 
     def test_asked_for_it_the_answer_carries_both(self):
         from oold.agent.prompts import property_schema
 
-        item = property_schema({"e1": ("name",)}, evidence=True)["properties"]["fillable"]["properties"]["e1"]["items"]
+        item = items_for(property_schema({"e1": ("name",)}, evidence=True))
         assert item["required"] == ["property", "stated"]
         assert item["properties"]["property"]["enum"] == ["name"]
 
@@ -990,7 +1142,7 @@ class TestAskingForTheWordsThatStateIt:
         client = MultiStepClient(detects=[])
         plan = (PlannedEntity(key="e1", classes=("Person",), mention="Ada"),)
         agent(client).fillable_properties(request(), plan)
-        assert client.formats[-1]["properties"]["fillable"]["properties"]["e1"]["items"]["type"] == "string"
+        assert items_for(client.formats[-1])["type"] == "string"
 
     def test_what_the_model_wrote_is_kept_for_the_caller(self):
         """The answer is the names; this is the working behind them."""
@@ -1208,17 +1360,22 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
     def test_an_entity_a_chosen_embedding_absorbs_leaves_the_top_level_plan(self):
         client, result = self.run()
         assert result.absorbed == {"e2": "e1"}
-        assert client.calls == 3, "the absorbed entity no longer has an extract call of its own"
+        # It is still asked which properties it fills, because that answer is
+        # what the holder writes inside itself. What it no longer has is a
+        # place of its own in the extract call.
+        assert len([fmt for fmt in client.formats if _is_keyed(fmt)]) == 1
 
     def test_the_holder_is_the_only_entity_the_extract_call_is_asked_to_report(self):
         client, _ = self.run()
-        assert 'under the id given here: e1 ("Andrea").' in client.messages[2][0].content
+        content = extract_system(client)
+        assert 'e1 ("Andrea"):' in content
+        assert 'e2 ("Hauptstrasse 1"):' not in content
 
-    def test_the_absorbed_entity_keeps_the_id_it_was_planned_under(self):
-        """The embedded object carries an id as a top-level one does, and
-        anything may still point at it, so the id slot has to offer it."""
-        client, result = self.run()
-        assert embedded_in(client.formats[2])["properties"]["id"]["enum"] == ["e1", "e2"]
+    def test_the_absorbed_entity_keeps_what_the_plan_read_of_it(self):
+        """It is written inside its holder rather than under a key of its
+        own, so the plan's record of it is the only place its class and its
+        mention survive."""
+        _, result = self.run()
         assert result.selected["e2"] == ("PostalAddress",)
         assert result.mentions["e2"] == "Hauptstrasse 1"
 
@@ -1228,8 +1385,8 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
         the absorbed entity with a class and an id and nowhere to put its
         value."""
         client, _ = self.run()
-        assert "streetAddress" in embedded_in(client.formats[2])["properties"]
-        assert "streetAddress" not in items_of(client.formats[2])["properties"]
+        assert "streetAddress" in embedded_in(extract_format(client))["properties"]
+        assert "streetAddress" not in items_of(extract_format(client))["properties"]
 
     def test_the_absorbed_entity_is_reported_inside_its_holder(self):
         _, result = self.run()
@@ -1248,7 +1405,10 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
             ],
         )
         assert result.absorbed == {}
-        assert client.calls == 4
+        # Detect, three property calls and one extract call per entity. The
+        # third property call is the object standing in `address`, which is
+        # asked about whether or not the slot holding it is chosen.
+        assert client.calls == 6
         assert sorted(entity["id"] for entity in result.payload["entities"]) == ["e1", "e2"]
 
     def test_an_entity_two_holders_could_absorb_stays_at_the_top_level(self):
@@ -1311,11 +1471,168 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
         assert links == [Edge(source="e2", prop="worksFor", target="e3")]
         assert dangling == []
 
+    def test_an_edge_an_embedded_object_states_is_read_from_where_it_stands(self):
+        """The object is where an entity is written, and an entity written in
+        place points at others. Reading the top level alone leaves the thing
+        it names with nothing pointing at it in the record while the answer
+        points at it."""
+        from oold.agent.extraction import _edges_of
+
+        answered = [
+            {"id": "e1", "type": "Recipe", "supply": [{"id": "s1", "type": "HowToSupply", "item": ["e2"]}]},
+            {"id": "e2", "type": "Product", "name": "Sugar"},
+        ]
+        links, dangling = _edges_of(answered, {"item": ("Thing",)})
+        assert links == [Edge(source="s1", prop="item", target="e2")]
+        assert dangling == []
+
     def test_the_record_is_serialisable(self):
         _, result = self.run()
         described = result.describe()
         assert json.dumps(described)
         assert described["absorbed"] == {"e2": "e1"}
+
+
+EMBEDDED_QUANTITY = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string"},
+            "id": {"type": "string"},
+            "unitText": {"type": "string"},
+            "unitCode": {"type": "string"},
+            "name": {"type": "string"},
+        },
+        "required": ["type"],
+    },
+}
+"""An embedded object with more than one slot, one of them named as the holder
+names one of its own.
+
+``name`` is the collision the property step has to survive. The holder choosing
+it says the document names the person, and it says nothing about whether the
+quantity written inside the person is named."""
+
+QUANTITY_SCHEMA = {
+    **SCHEMA,
+    "properties": {
+        "entities": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    **SCHEMA["properties"]["entities"]["items"]["properties"],
+                    "quantity": EMBEDDED_QUANTITY,
+                },
+                "required": ["type"],
+            },
+        }
+    },
+}
+
+QUANTITY_BRANCHES = {**BRANCHES, "Person": {**BRANCHES["Person"], "quantity": EMBEDDED_QUANTITY}}
+
+
+def quantity_request():
+    return ExtractionRequest(
+        document="Ada carries 3 g.",
+        schema=QUANTITY_SCHEMA,
+        branches=QUANTITY_BRANCHES,
+        parents=PARENTS,
+        ranges=RANGES,
+    )
+
+
+class TestTheObjectWrittenInsideAnEntityIsAskedAboutToo:
+    """The property step runs over planned entities, and an object written
+    inside one is not planned.
+
+    So nothing ever chose its slots, and the extract call asked for every slot
+    the class it holds declares: a recipe's yield arrived as a quantity
+    carrying a maximum, a minimum, a unit code and a unit text that no step
+    had named, repeated in every class definition able to hold one.
+
+    The object is asked about as if it were an entity, under a key made of the
+    entity holding it and the slot it stands in. That key belongs to the one
+    step: it reaches no other, and nothing answers under it in the extract
+    call, where the object stays written inside its holder.
+    """
+
+    def run(self, fillable=None):
+        client = MultiStepClient(
+            plan=[{"candidates": ["Person"], "mention": "Ada"}],
+            fillable=fillable or {"fillable": {"e1": ["name", "quantity"], "e1__quantity": ["unitText"]}},
+            answers=[[{"id": "e1", "type": "Person", "name": "Ada", "quantity": [{"type": "QuantitativeValue"}]}]],
+        )
+        result = agent(client).run(quantity_request())
+        return client, result
+
+    def test_the_step_is_asked_what_the_object_states(self):
+        client, _ = self.run()
+        assert offered_properties(client)["e1__quantity"] == ["unitText", "unitCode", "name"]
+
+    def test_the_question_says_which_slot_of_which_entity_it_is_about(self):
+        client, _ = self.run()
+        listed = "\n".join(fillable_system(client, where) for where in range(len(fillable_formats(client))))
+        assert 'the object written into quantity of e1 ("Ada")' in listed
+
+    def test_what_it_chose_inside_is_what_the_object_carries(self):
+        client, _ = self.run()
+        inside = embedded_in(extract_format(client), "quantity")
+        assert sorted(inside["properties"]) == ["id", "type", "unitText"]
+
+    def test_what_it_chose_inside_is_required_inside(self):
+        """The same trade the top level makes: the step was asked which
+        properties the document states and it named this one, so a call that
+        may omit it asks the question twice and takes the cheaper answer."""
+        client, _ = self.run()
+        assert "unitText" in embedded_in(extract_format(client), "quantity")["required"]
+
+    def test_a_name_the_holder_chose_is_not_required_inside_the_object(self):
+        """The two vocabularies overlap and the questions do not. ``name`` is
+        chosen for the person, and whether the quantity written inside the
+        person is named was asked separately and answered no."""
+        client, _ = self.run()
+        inside = embedded_in(extract_format(client), "quantity")
+        assert "name" not in inside["properties"]
+        assert "name" not in inside["required"]
+
+    def test_the_class_slot_survives_whatever_was_chosen(self):
+        """It is what the embedded object's class is graded against, and no
+        step was ever asked about it."""
+        client, _ = self.run(fillable={"fillable": {"e1": ["quantity"], "e1__quantity": []}})
+        inside = embedded_in(extract_format(client), "quantity")
+        assert sorted(inside["properties"]) == ["id", "type"]
+        assert "type" in inside["required"]
+
+    def test_the_object_is_not_an_entity_anywhere_outside_that_step(self):
+        """It has no id of its own to be planned under, nothing points at it,
+        and the extract call answers under the plan's keys alone."""
+        client, result = self.run()
+        assert sorted(result.selected) == ["e1"]
+        assert sorted(result.properties_chosen) == ["e1"]
+        assert sorted(key for fmt in client.formats if _is_keyed(fmt) for key in fmt["properties"]) == ["e1"]
+
+    def test_a_name_invented_inside_is_reported_against_the_entity_holding_it(self):
+        _, result = self.run(fillable={"fillable": {"e1": ["name"], "e1__quantity": ["sparkle"]}})
+        assert result.properties_invented == {"e1": ("sparkle",)}
+
+    def test_the_objects_share_one_call_rather_than_taking_one_each(self):
+        """Two entities of a class ask the same question, so a call per class
+        is a call per question. An object standing in a slot asks a question
+        of its own, and one call each turns a page holding a dozen into a
+        dozen calls."""
+        client = MultiStepClient(
+            plan=[
+                {"candidates": ["Person"], "mention": "Ada"},
+                {"candidates": ["Person"], "mention": "Grace"},
+            ],
+            fillable={"fillable": {"e1": ["name"], "e2": ["name"], "e1__quantity": [], "e2__quantity": []}},
+            answers=[[{"id": "e1", "type": "Person"}, {"id": "e2", "type": "Person"}]],
+        )
+        agent(client).run(quantity_request())
+        assert len(fillable_formats(client)) == 2
 
 
 class TestASchemaThatOffersNoObjectSlot:
@@ -1340,9 +1657,430 @@ class TestASchemaThatOffersNoObjectSlot:
         client = MultiStepClient()
         result = agent(client).run(request())
         assert result.absorbed == {}
-        assert client.calls == 4
-        assert items_of(client.formats[2])["properties"]["id"]["enum"] == ["e1"]
-        assert items_of(client.formats[3])["properties"]["id"]["enum"] == ["e2"]
+        assert client.calls == 5
+        assert sorted(key for fmt in client.formats if _is_keyed(fmt) for key in fmt["properties"]) == ["e1", "e2"]
         assert sorted(entity["id"] for entity in result.payload["entities"]) == ["e1", "e2"]
         assert result.properties_chosen == {"e1": ("name", "worksFor"), "e2": ("name",)}
         assert result.links == [Edge(source="e1", prop="worksFor", target="e2")]
+
+
+class TestAListEncodedAsAString:
+    """claude-sonnet-5 answers the plan step with the array inside a string.
+
+    The entities are right and doubly encoded, so a reader taking the declared
+    type at its word plans nothing and the chain stops after its first call.
+    """
+
+    def _entities(self, payload):
+        from oold.agent.extraction import _entities_of
+
+        return _entities_of(payload)
+
+    def test_the_entities_are_read_out_of_the_string(self):
+        payload = {"entities": '[{"mention": "Ada", "candidates": ["Person"]}]'}
+        assert self._entities(payload) == [{"mention": "Ada", "candidates": ["Person"]}]
+
+    def test_the_object_brace_the_model_put_inside_the_quotes_is_dropped(self):
+        """The answer seen in the wild is not a quoted array: it is a quoted
+        object whose opening brace was eaten, so the string ends one brace
+        past the array."""
+        payload = {"entities": '[{"mention": "Ada", "candidates": ["Person"]}]}'}
+        assert self._entities(payload) == [{"mention": "Ada", "candidates": ["Person"]}]
+
+    def test_a_lone_wrapper_is_unwrapped_too(self):
+        payload = {"EntityCandidates": '[{"mention": "Ada", "candidates": ["Person"]}]'}
+        assert self._entities(payload) == [{"mention": "Ada", "candidates": ["Person"]}]
+
+    def test_prose_is_still_the_failure_it_is(self):
+        assert self._entities({"entities": "I could not find any entities."}) == []
+
+    def test_a_string_holding_something_other_than_objects_is_refused(self):
+        assert self._entities({"entities": '["Ada", "Acme"]'}) == []
+
+    def test_a_plain_list_is_unaffected(self):
+        assert self._entities({"entities": [{"mention": "Ada"}]}) == [{"mention": "Ada"}]
+
+
+class TestTheCatalogueEntryFollowsTheGrammar:
+    """The entry describes the class the call is being asked about.
+
+    A recipe extract was shown `cookingMethod`, `cookTime`, `recipeCategory`
+    and `recipeCuisine`, none of them in its grammar, and not shown `name`,
+    `author` or `hasPart`, all three of which were.
+    """
+
+    ENTRY = (
+        "- Person\n"
+        "  A person, alive or dead.\n"
+        "  extends: Thing\n"
+        "  name (text)\n"
+        "  jobTitle (text)\n"
+        "  worksFor (link: Organization)\n"
+        "  reached by: Organization.employee"
+    )
+
+    def _narrowed(self, keep):
+        from dataclasses import replace
+
+        from oold.agent.enforcement import ARMS
+
+        enforcement = replace(ARMS["schema-dump-catalog-enforced"], catalogue=("Person",), catalogue_text=(self.ENTRY,))
+        return enforcement.with_properties(keep).catalogue_text[0]
+
+    def test_a_property_outside_the_grammar_is_dropped(self):
+        assert "jobTitle" not in self._narrowed({"name", "worksFor"})
+
+    def test_a_property_inside_it_stays(self):
+        entry = self._narrowed({"name", "worksFor"})
+        assert "name (text)" in entry
+        assert "worksFor (link: Organization)" in entry
+
+    def test_what_the_class_is_survives_the_narrowing(self):
+        """The heading, the gloss and what it extends say what the class is,
+        not what this call may write."""
+        entry = self._narrowed(set())
+        for line in ("- Person", "A person, alive or dead.", "extends: Thing"):
+            assert line in entry
+
+    def test_an_entry_with_no_rendering_is_left_alone(self):
+        from dataclasses import replace
+
+        from oold.agent.enforcement import ARMS
+
+        bare = replace(ARMS["schema-dump-catalog-enforced"], catalogue=("Person",), catalogue_text=None)
+        assert bare.with_properties({"name"}).catalogue_text is None
+
+
+class TestTheFillableStepIsShownItsClasses:
+    """The step is asked which of a class's properties the document fills.
+
+    Shown names alone it files values under the wrong slot: `contentLocation`
+    and `provider` both read like the gallery holding a painting, and the
+    entry is where they are told apart.
+    """
+
+    def _system(self, **kwargs):
+        client = MultiStepClient()
+        agent(client, **kwargs).run(request())
+        return fillable_system(client)
+
+    def test_the_entries_are_shown(self):
+        assert "The classes these entities were placed in:" in self._system()
+
+    def test_only_the_classes_the_plan_settled_on(self):
+        """The rest of the catalogue describes classes nothing on the plan
+        can be."""
+        shown = self._system()
+        assert "- Person" in shown
+        assert "- Movie" not in shown
+
+
+class TestEntitiesOfOneClassShareAnEnumeration:
+    """Nineteen entities over four classes wrote the enumeration nineteen
+    times, and Anthropic refused the grammar as too complex to compile."""
+
+    def _schema(self):
+        from oold.agent.prompts import property_schema
+
+        return property_schema({"e1": ("name", "author"), "e2": ("name", "author"), "e3": ("name",)})
+
+    def test_one_definition_per_distinct_set(self):
+        assert len(self._schema()["$defs"]) == 2
+
+    def test_entities_offered_the_same_names_reach_the_same_one(self):
+        offered = self._schema()["properties"]["fillable"]["properties"]
+        assert offered["e1"] == offered["e2"]
+        assert offered["e1"] != offered["e3"]
+
+    def test_every_entity_still_gets_its_own_names(self):
+        from oold.agent.prompts import property_schema
+
+        built = property_schema({"e1": ("name", "author"), "e3": ("name",)})
+        assert enums_of(built) == {"e1": ["name", "author"], "e3": ["name"]}
+
+
+class TestTheFlagFormOfTheFillableStep:
+    """The same question asked as a boolean per property.
+
+    A provider refuses an enumeration of a hundred and thirty-three strings
+    as too complex to compile, however short the array is bounded. A fixed
+    object of booleans carries no enumeration.
+    """
+
+    def _schema(self, **kwargs):
+        from oold.agent.prompts import property_schema
+
+        return property_schema({"e1": ("name", "author")}, flags=True, **kwargs)
+
+    def _definition(self):
+        built = self._schema()
+        reference = built["properties"]["fillable"]["properties"]["e1"]
+        return built["$defs"][reference["$ref"].rsplit("/", 1)[-1]]
+
+    def test_every_property_is_a_boolean(self):
+        properties = self._definition()["properties"]
+        assert {name: slot["type"] for name, slot in properties.items()} == {
+            "name": "boolean",
+            "author": "boolean",
+        }
+
+    def test_nothing_is_enumerated(self):
+        import json
+
+        assert '"enum"' not in json.dumps(self._schema())
+
+    def test_every_property_is_required_so_none_is_skipped(self):
+        """A property left out is the recall failure the form exists to fix,
+        and optional keys are the shape the provider charges for."""
+        assert self._definition()["required"] == ["name", "author"]
+
+    def test_the_answer_is_read_as_the_names_marked_true(self):
+        from oold.agent.extraction import _stated_properties
+
+        assert _stated_properties({"name": True, "author": False}) == ["name"]
+
+    def test_the_name_form_is_still_read(self):
+        from oold.agent.extraction import _stated_properties
+
+        assert _stated_properties(["name"]) == ["name"]
+
+    def test_a_run_in_the_flag_form_reaches_the_same_answer(self):
+        client = MultiStepClient(
+            fillable={
+                "fillable": {
+                    "e1": {"name": True, "worksFor": True, "jobTitle": False},
+                    "e2": {"name": True, "legalName": False},
+                }
+            }
+        )
+        result = agent(client, property_flags=True).run(request())
+        assert result.properties_chosen == {"e1": ("name", "worksFor"), "e2": ("name",)}
+
+
+class TestWhatTheEnumerationIsBuying:
+    """The property step can be asked the same question with no grammar.
+
+    What the enumeration prevents is only countable by taking it away: a name
+    the step answers that it was never offered is dropped either way, so the
+    constrained run cannot tell you whether the model would have invented one.
+    """
+
+    OFFERED = {"fillable": {"e1": ["name", "worksFor", "sparkle"], "e2": ["name", "glow"]}}
+
+    def test_a_name_outside_the_offer_is_recorded(self):
+        client = MultiStepClient(fillable=self.OFFERED)
+        result = agent(client, constrain_properties=False).run(request())
+        assert result.properties_invented == {"e1": ("sparkle",), "e2": ("glow",)}
+
+    def test_it_is_still_dropped_from_the_answer(self):
+        client = MultiStepClient(fillable=self.OFFERED)
+        result = agent(client, constrain_properties=False).run(request())
+        assert result.properties_chosen["e1"] == ("name", "worksFor")
+
+    def test_the_property_call_is_sent_no_grammar(self):
+        client = MultiStepClient()
+        agent(client, constrain_properties=False).run(request())
+        assert all(fmt is None for fmt in fillable_formats(client)) or not fillable_formats(client)
+
+    def test_the_extract_call_still_has_one(self):
+        """The axis is the property step alone, so a run stays comparable on
+        everything else."""
+        client = MultiStepClient()
+        agent(client, constrain_properties=False).run(request())
+        assert extract_format(client) is not None
+
+    def test_an_answer_inside_the_offer_records_nothing(self):
+        """Which is what a bound grammar guarantees. The record counts what
+        the model wrote, not what the arm asked for, so a run under a real
+        decoder comes back empty by construction."""
+        client = MultiStepClient()
+        assert agent(client).run(request()).properties_invented == {}
+
+
+class TestTheAnswerFormIsSaidInWords:
+    """A condition that sends no schema leaves the words the only place the
+    form is stated. Asked for flags with the grammar off, the property step
+    was sent a request byte-identical to the one asking for names."""
+
+    def _system(self, **kwargs):
+        client = MultiStepClient()
+        agent(client, **kwargs).run(request())
+        return fillable_system(client)
+
+    def test_the_names_form_asks_for_a_list(self):
+        assert "one list of property names per entity" in self._system()
+
+    def test_the_flag_form_asks_for_true_and_false(self):
+        said = self._system(property_flags=True)
+        assert "true where the document states a value" in said
+        assert "one list of property names per entity" not in said
+
+    def test_it_is_said_even_with_no_grammar(self):
+        said = self._system(property_flags=True, constrain_properties=False)
+        assert "true where the document states a value" in said
+
+    def test_the_two_forms_send_different_requests(self):
+        names = self._system(constrain_properties=False)
+        flags = self._system(property_flags=True, constrain_properties=False)
+        assert names != flags
+
+
+class TestTheRequestIsSizedToWhatCompiles:
+    """The compiler charges for entities times names, not for either alone.
+
+    Measured on claude-haiku-4-5: 5 names per entity fits 64 entities, 20
+    names fits 35, 62 names fits 12, 133 names fits 7. Over the budget the
+    request is refused outright, so the step has to size itself.
+    """
+
+    def _calls(self, names, profile="anthropic"):
+        built = agent(MultiStepClient(detects=[]), profile=profile)
+        return built._per_call(tuple(f"p{j}" for j in range(names)))
+
+    def test_a_narrow_class_goes_in_one_call(self):
+        assert self._calls(5) >= 40
+
+    def test_a_wide_class_is_split(self):
+        assert 1 < self._calls(62) < 20
+
+    def test_the_split_follows_the_names_not_a_fixed_count(self):
+        assert self._calls(5) > self._calls(62) > self._calls(133)
+
+    def test_a_provider_declaring_no_budget_is_not_split(self):
+        assert self._calls(62, profile="openai") >= 62
+
+    def test_every_entity_still_reaches_a_call(self):
+        client = MultiStepClient()
+        result = agent(client).run(request())
+        assert set(result.properties_chosen) == {"e1", "e2"}
+
+
+class TestAnObjectTwoClassesHoldIsWrittenOnce:
+    """The class definitions are shared through ``$defs`` and what they hold
+    is not, so the grammar repeats an embedded object once per class able to
+    hold it."""
+
+    def _defs(self, **extra):
+        from oold.agent.extraction import _hoisted
+
+        quantity = {"type": "object", "properties": {"unitText": {"type": "string"}}}
+        return _hoisted({
+            "Person": {"type": "object", "properties": {"height": quantity}},
+            "Book": {"type": "object", "properties": {"weight": quantity}},
+            **extra,
+        })
+
+    def test_the_repeated_body_is_written_once_and_referenced(self):
+        hoisted = self._defs()
+        assert hoisted["Person"]["properties"]["height"] == {"$ref": "#/$defs/shared1"}
+        assert hoisted["Book"]["properties"]["weight"] == {"$ref": "#/$defs/shared1"}
+        assert hoisted["shared1"] == {"type": "object", "properties": {"unitText": {"type": "string"}}}
+
+    def test_a_body_only_one_definition_holds_stays_where_it_is(self):
+        from oold.agent.extraction import _hoisted
+
+        only = {"Person": {"type": "object", "properties": {"height": {"type": "object", "properties": {}}}}}
+        assert _hoisted(only) == only
+
+    def test_a_definition_is_never_hoisted_into_a_reference_to_another(self):
+        """A class definition is an object with properties like any other, so
+        hoisting on shape alone leaves a ``$defs`` entry that is nothing but a
+        ``$ref``, which OpenAI rejects as not a valid JSON Schema."""
+        from oold.agent.extraction import _hoisted
+
+        body = {"type": "object", "properties": {"name": {"type": "string"}}}
+        hoisted = _hoisted({"Person": body, "Author": dict(body)})
+        assert hoisted == {"Person": body, "Author": body}
+
+    def test_two_bodies_differing_anywhere_stay_apart(self):
+        """The same slot pinned to different ids is a different grammar, and
+        sharing it would offer one entity's slot the targets of another's."""
+        from oold.agent.extraction import _hoisted
+
+        left = {"type": "object", "properties": {"of": {"enum": ["e1"]}}}
+        right = {"type": "object", "properties": {"of": {"enum": ["e2"]}}}
+        hoisted = _hoisted({
+            "Person": {"type": "object", "properties": {"a": left, "b": left}},
+            "Book": {"type": "object", "properties": {"a": right, "b": right}},
+        })
+        assert len([name for name in hoisted if name.startswith("shared")]) == 2
+
+    def test_a_batch_keeps_the_body_its_definitions_reach(self):
+        """It is referenced from inside a definition and not from a key, so
+        narrowing a batch by its keys alone drops it and the provider refuses
+        the batch for a reference to something not in the schema."""
+        from oold.agent.extraction import _reachable_defs
+
+        hoisted = self._defs()
+        assert _reachable_defs({"Person"}, hoisted) == {"Person", "shared1"}
+
+
+class TestAProviderThatWillNotCompileTheBatch:
+    """A budget predicts the boundary and does not find it.
+
+    The measured budget put nineteen keys one over, and the same schema with
+    eighteen compiled. Halving costs a wasted request and needs no model of
+    the provider, so it survives the catalogue or the plan moving.
+    """
+
+    class _Picky(MultiStepClient):
+        """Refuses any extract call carrying more than one entity."""
+
+        def invoke(self, messages, *, response_format=None, strict=False):
+            properties = (response_format or {}).get("properties") or {}
+            if _is_keyed(response_format) and len(properties) > 1:
+                raise RuntimeError("The compiled grammar is too large, which would cause performance issues.")
+            return super().invoke(messages, response_format=response_format, strict=strict)
+
+    def test_the_run_still_reports_every_entity(self):
+        result = agent(self._Picky()).run(request())
+        assert sorted(entity["id"] for entity in result.payload["entities"]) == ["e1", "e2"]
+
+    def test_it_asked_one_entity_at_a_time(self):
+        client = self._Picky()
+        agent(client).run(request())
+        assert all(len(fmt["properties"]) == 1 for fmt in client.formats if _is_keyed(fmt) and fmt)
+
+    def test_another_failure_is_not_retried_away(self):
+        import pytest
+
+        class Broken(MultiStepClient):
+            def invoke(self, messages, *, response_format=None, strict=False):
+                if _is_keyed(response_format):
+                    raise RuntimeError("the deployment is on fire")
+                return super().invoke(messages, response_format=response_format, strict=strict)
+
+        with pytest.raises(RuntimeError, match="on fire"):
+            agent(Broken()).run(request())
+
+    def test_the_refusal_is_recognised_by_what_it_says(self):
+        from oold.agent.extraction import _refused_to_compile
+
+        assert _refused_to_compile(RuntimeError("Schema is too complex for compilation."))
+        assert _refused_to_compile(RuntimeError("Expected at most 1000 enum values"))
+        assert not _refused_to_compile(RuntimeError("rate limit exceeded"))
+
+
+class TestAHostThatRefusesByAnsweringNothing:
+    """Two backends signal a refused schema with HTTP 200 and no choices.
+
+    There is no error to read, so it reaches the agent as "answered with no
+    choices" and reads like a dead deployment. llama-3.3-70b-instruct was
+    written off on that reading and answers a 600-property schema fine.
+    """
+
+    class _Silent(MultiStepClient):
+        def invoke(self, messages, *, response_format=None, strict=False):
+            properties = (response_format or {}).get("properties") or {}
+            if _is_keyed(response_format) and len(properties) > 1:
+                raise ValueError("llama-3.3-70b-instruct answered with no choices, so there is nothing to read")
+            return super().invoke(messages, response_format=response_format, strict=strict)
+
+    def test_the_batch_is_split_rather_than_failed(self):
+        result = agent(self._Silent()).run(request())
+        assert sorted(entity["id"] for entity in result.payload["entities"]) == ["e1", "e2"]
+
+    def test_the_refusal_is_recognised(self):
+        from oold.agent.extraction import _refused_to_compile
+
+        assert _refused_to_compile(ValueError("m answered with no choices, so there is nothing to read"))

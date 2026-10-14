@@ -122,6 +122,12 @@ _PROPERTY_FORM = (
     "using the names exactly as they are written here."
 )
 
+_PROPERTY_FORM_FLAGS = (
+    "Answer with JSON only. Under each entity's id give an object with one entry per property "
+    "listed for it, true where the document states a value for that property and false where it "
+    "does not. Use the names exactly as they are written here and leave none of them out."
+)
+
 _PROPERTY_HONESTY = (
     "Both ways of being wrong cost something. A property you leave out will not be asked for again, "
     "so a value that is there is lost. A property you name will be asked for next, and if the "
@@ -137,6 +143,7 @@ include when unsure, which is what it did.
 """
 
 _PROPERTY_ENTITIES = "The entities, with the properties each one may carry:"
+_PROPERTY_CLASSES = "The classes these entities were placed in:"
 
 
 @dataclass(frozen=True)
@@ -275,7 +282,9 @@ def selection_schema(catalogue: tuple[str, ...], k: int) -> dict[str, Any]:
     }
 
 
-def property_schema(offered: Mapping[str, Sequence[str]], evidence: bool = False) -> dict[str, Any]:
+def property_schema(
+    offered: Mapping[str, Sequence[str]], evidence: bool = False, flags: bool = False
+) -> dict[str, Any]:
     """The answer shape the property step asks for.
 
     One array per entity, whose items enumerate **that entity's own** property
@@ -300,29 +309,69 @@ def property_schema(offered: Mapping[str, Sequence[str]], evidence: bool = False
     empty = [key for key, names in offered.items() if not names]
     if empty:
         raise ValueError(f"no property is available for {', '.join(empty)}, so the enumeration would admit nothing")
+    # One enumeration per distinct property set, shared by every entity that
+    # has it. Entities of one class are offered the same names, so writing the
+    # enumeration per key repeats it as many times as the plan found that
+    # class: nineteen entities over four classes compiled to a grammar
+    # Anthropic refused as too complex, where four shared ones compile.
+    shapes: dict[tuple[str, ...], str] = {}
+    defs: dict[str, Any] = {}
+    for names in offered.values():
+        shape = tuple(names)
+        if shape in shapes:
+            continue
+        identifier = f"properties{len(shapes) + 1}"
+        shapes[shape] = identifier
+        defs[identifier] = _property_set(list(shape), evidence, flags)
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "FillableProperties",
         "description": "Which properties of each entity the document gives a value for.",
         "type": "object",
+        "$defs": defs,
         "properties": {
             "fillable": {
                 "type": "object",
-                "properties": {
-                    key: {
-                        "type": "array",
-                        "maxItems": len(names),
-                        "items": _property_item(list(names), evidence),
-                        "description": f"The properties of {key} the document states a value for.",
-                    }
-                    for key, names in offered.items()
-                },
+                "properties": {key: {"$ref": f"#/$defs/{shapes[tuple(names)]}"} for key, names in offered.items()},
                 "required": list(offered),
                 "additionalProperties": False,
             }
         },
         "required": ["fillable"],
         "additionalProperties": False,
+    }
+
+
+def _property_set(names: list[str], evidence: bool, flags: bool) -> dict[str, Any]:
+    """One entity's answer: the names it states, or a flag for every name.
+
+    The flag form carries no enumeration. A provider compiles an enumeration
+    of a hundred and thirty-three strings into an automaton it refuses as too
+    complex however short the array is bounded, where the same question asked
+    as a fixed object of booleans compiles at once.
+
+    It costs the output instead: every property is written whether or not the
+    document states it, which is roughly twenty times the answer. What it
+    buys beyond compiling is a decision per property rather than a recall
+    task, and one token per property whose probability a caller reading
+    logprobs can take as the model's confidence without asking for it.
+    """
+    if not flags:
+        return {
+            "type": "array",
+            "maxItems": len(names),
+            "items": _property_item(names, evidence),
+            "description": "The properties this entity states a value for.",
+        }
+    return {
+        "type": "object",
+        "properties": {
+            name: {"type": "boolean", "description": f"Whether the document states a value for {name}."}
+            for name in names
+        },
+        "required": list(names),
+        "additionalProperties": False,
+        "description": "For each property, whether the document states a value for it.",
     }
 
 
@@ -345,6 +394,9 @@ def build_property_messages(
     request: ExtractionRequest,
     offered: Mapping[str, Sequence[str]],
     named: Mapping[str, str] | None = None,
+    points_at: Mapping[str, Sequence[str]] | None = None,
+    enforcement: Enforcement | None = None,
+    flags: bool = False,
 ) -> list[Message]:
     """The messages the property step sends.
 
@@ -352,24 +404,49 @@ def build_property_messages(
     properties are listed in the system message as well as enumerated in the
     answer shape, because an arm that shows no schema still has to say what the
     names are before it can ask which of them the document fills.
+
+    ``points_at`` names, per node-valued property, the planned entities its
+    range admits. The step otherwise chooses on the name alone and picks the
+    one that reads like the document: a recipe page with its ingredients
+    planned as `HowToSupply` had `recipeIngredient` chosen over `supply`, and
+    `recipeIngredient` ranges over `ItemList`, so the fill step pinned it to
+    the sections and every ingredient came out isolated. The range decides
+    which property can hold the plan, and the step choosing could not see it.
     """
     described = request.property_text or {}
-    if described:
+    reach = points_at or {}
+
+    def _line(name: str) -> str:
+        text = f"  {name}: {described[name]}" if name in described else f"  {name}"
+        if name not in reach:
+            return text
+        targets = ", ".join(reach[name])
+        return f"{text} (points at {targets})" if targets else f"{text} (points at nothing in this plan)"
+
+    if described or reach:
         # One line per property, because a comment does not fit beside a name
         # and the step is choosing between them rather than scanning a list.
         lines: list[str] = []
         for key, names in offered.items():
             lines.append(f"{(named or {}).get(key) or key}:")
-            lines += [f"  {name}: {described[name]}" if name in described else f"  {name}" for name in names]
+            lines += [_line(name) for name in names]
         listed = "\n".join(lines)
     else:
         listed = "\n".join(f"{(named or {}).get(key) or key}: {', '.join(names)}" for key, names in offered.items())
-    sections = [
-        _PROPERTY_TASK,
-        _PROPERTY_FORM,
-        _PROPERTY_HONESTY,
-        f"{_PROPERTY_ENTITIES}\n{listed}",
-    ]
+    # The form is said in words as well as declared in the schema, because a
+    # condition that sends no schema leaves the words the only place it is
+    # stated: asked for flags with the grammar off, the step was sent a
+    # request byte-identical to the one asking for names.
+    sections = [_PROPERTY_TASK, _PROPERTY_FORM_FLAGS if flags else _PROPERTY_FORM, _PROPERTY_HONESTY]
+    if enforcement is not None and enforcement.catalogue and enforcement.catalogue_in_prompt:
+        # The classes the plan settled on, described. The step is asked which
+        # of a class's properties the document fills, and the name alone is
+        # not the question: `contentLocation` and `provider` both read like
+        # the gallery holding a painting, and the entry is where they are
+        # told apart.
+        entries = enforcement.catalogue_text or tuple(f"- {name}" for name in enforcement.catalogue)
+        sections.append(f"{_PROPERTY_CLASSES}\n" + "\n".join(entries))
+    sections.append(f"{_PROPERTY_ENTITIES}\n{listed}")
     return [
         Message(role="system", content="\n\n".join(sections)),
         Message(role="user", content=request.document),

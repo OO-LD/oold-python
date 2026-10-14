@@ -1,5 +1,3 @@
-
-
 class TestAFormatTheProviderDoesNotImplement:
     """Supporting `format` is not supporting its values.
 

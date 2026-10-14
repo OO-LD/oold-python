@@ -17,6 +17,7 @@ import copy
 import json
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -41,6 +42,12 @@ from oold.agent.union import hierarchy_union, union_schema
 __all__ = ["Edge", "ExtractionAgent", "ExtractionResult", "PlannedEntity", "parse_json_answer"]
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.MULTILINE)
+
+_Group = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]
+"""What makes one extract call: a shortlist, the properties the step chose,
+the ones an absorbed entity brings, and what it chose inside each embedded
+object. Entities sharing a call share the schema it is sent, so two that
+differ in any of the four cannot share one."""
 
 
 def parse_json_answer(text: str) -> Any | None:
@@ -145,6 +152,13 @@ class ExtractionResult:
     unpinned: list[str] = field(default_factory=list)
     """Reference properties left open because no planned entity fits their
     range. Those slots ran unconstrained, and the record says which."""
+    properties_invented: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """Per entity, the property names the step answered that it was not
+    offered.
+
+    Always zero while a grammar binds the enumeration, which is the point: it
+    is what the enumeration was buying, and it can only be counted by asking
+    the same question without one."""
     properties_chosen: dict[str, tuple[str, ...]] = field(default_factory=dict)
     """The properties the property step kept, per entity.
 
@@ -207,8 +221,11 @@ class ExtractionAgent:
         orchestration: Orchestration = Orchestration.SINGLE_SHOT,
         *,
         attempts: int = 1,
-        shortlist_k: int = 3,
+        shortlist_k: int = 1,
         close_properties: bool = True,
+        keyed_extract: bool = True,
+        property_flags: bool = False,
+        constrain_properties: bool = True,
         plan_retry: bool | None = None,
         information: Callable[[str, str], Any] | None = None,
     ) -> None:
@@ -221,6 +238,7 @@ class ExtractionAgent:
         a caller that supplies nothing gets that behaviour by default. See
         :meth:`_ask_for`."""
         self.asked: list[dict[str, str]] = []
+        self.properties_invented: dict[str, tuple[str, ...]] = {}
         """Every escalation, in order, whether or not it was answered."""
         self.supplied: dict[str, dict[str, Any]] = {}
         """What the caller answered, per entity."""
@@ -235,6 +253,9 @@ class ExtractionAgent:
         """How many classes the select step may keep per entity. One is the
         commit case, where a wrong selection cannot be recovered."""
         self.close_properties = close_properties
+        self.keyed_extract = keyed_extract
+        self.property_flags = property_flags
+        self.constrain_properties = constrain_properties
         """Whether the property step's answer removes the slots it left out.
 
         On, the extract schema carries the chosen properties, the required
@@ -737,7 +758,25 @@ class ExtractionAgent:
             )
 
         available = self._available_properties(request, placed)
-        chosen = self._choose_properties(request, log, placed, available)
+        embedded = self._inside_properties(request, placed, available)
+        answered = self._choose_properties(
+            request,
+            log,
+            placed,
+            {**available, **{_inside_key(key, slot): names for (key, slot), names in embedded.items()}},
+        )
+        chosen = {key: names for key, names in answered.items() if key in available}
+        # The step's answer about an embedded object, resolved back to the
+        # entity holding it and the slot it stands in. The key it was asked
+        # under does not survive this line.
+        within: dict[str, dict[str, tuple[str, ...]]] = {}
+        for key, slot in embedded:
+            picked = answered.get(_inside_key(key, slot), ())
+            if picked:
+                within.setdefault(key, {})[slot] = picked
+        # A name invented for an embedded object is filed under the entity
+        # holding it, so the record this reports stays keyed by the plan.
+        self.properties_invented = _by_holder(self.properties_invented, available)
         filling, named = self._filling(placed, available, chosen)
         absorbed = _absorbed_by(request.schema, placed, chosen, request.ranges, request.parents)
         inside = _inside(absorbed, filling)
@@ -748,22 +787,33 @@ class ExtractionAgent:
         # argument one step on: entities sharing a call share the schema that
         # call is sent, so two that fill different properties can no more share
         # one than two that shortlisted different classes. The properties an
-        # absorbed entity brings are a third key for that same reason.
-        groups: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], list[str]] = {}
+        # absorbed entity brings are a third key for that same reason, and what
+        # the step chose inside an embedded object is a fourth.
+        groups: dict[_Group, list[str]] = {}
         for entity in placed:
             if entity.key in absorbed:
                 continue
-            key = (entity.classes, filling.get(entity.key, ()), inside.get(entity.key, ()))
+            key = (
+                entity.classes,
+                filling.get(entity.key, ()),
+                inside.get(entity.key, ()),
+                tuple(sorted(within.get(entity.key, {}).items())),
+            )
             groups.setdefault(key, []).append(entity.key)
+
+        if self.keyed_extract:
+            return self._keyed_extract(request, log, plan, groups, absorbed, selected, chosen, named, text)
 
         merged: list[Any] = []
         unpinned: list[str] = []
         last: ExtractionResult | None = None
-        for (classes, kept, held), keys in groups.items():
-            narrowed = self.enforcement.with_catalogue(classes)
-            filler = ExtractionAgent(self.client, narrowed, self.profile, attempts=self.attempts)
+        holding = _holding_objects(request)
+        for (classes, kept, held, chose), keys in groups.items():
             wanted = self._ask_for(keys, frozenset(required).difference(kept))
             keep = set(kept) | set(held) | required.intersection(wanted)
+            narrowing = _within(chose, held, holding)
+            narrowed = self.enforcement.with_catalogue(classes).with_properties(keep)
+            filler = ExtractionAgent(self.client, narrowed, self.profile, attempts=self.attempts)
             # The ids this call may state, which is the ones it reports plus
             # the ones it writes inside them. An absorbed entity still answers
             # under the id it was planned under, so the id slot has to offer it
@@ -772,8 +822,10 @@ class ExtractionAgent:
             states = [*keys, *(one for one, holder in absorbed.items() if holder in owned)]
             step = ExtractionRequest(
                 document=request.document,
-                schema=_trim_properties(request.schema, keep) if self.close_properties else request.schema,
-                branches=_trim_branches(request.branches, keep) if self.close_properties else request.branches,
+                schema=_trim_properties(request.schema, keep, narrowing) if self.close_properties else request.schema,
+                branches=(
+                    _trim_branches(request.branches, keep, narrowing) if self.close_properties else request.branches
+                ),
                 parents=request.parents,
                 ranges=request.ranges,
                 instruction=self._extract_instruction(request, plan, keys, kept),
@@ -795,6 +847,7 @@ class ExtractionAgent:
         last.selected = selected
         last.mentions = dict(self._mentions)
         last.properties_chosen = chosen
+        last.properties_invented = dict(self.properties_invented)
         last.named = named
         last.absorbed = absorbed
         last.links = links
@@ -871,6 +924,44 @@ class ExtractionAgent:
                 available[entity.key] = names
         return available
 
+    def _inside_properties(
+        self,
+        request: ExtractionRequest,
+        plan: tuple[PlannedEntity, ...],
+        available: dict[str, tuple[str, ...]],
+    ) -> dict[tuple[str, str], tuple[str, ...]]:
+        """What the object standing in an embedded slot may carry.
+
+        The property step runs over planned entities, and an object written
+        inside one is not planned, so nothing ever chose its slots and the
+        extract call asked for every slot the class it holds declares. A
+        recipe's yield arrived as a quantity carrying a maximum, a minimum, a
+        unit code and a unit text that no step had named, repeated in every
+        class definition able to hold one.
+
+        So the object is asked about as if it were an entity, which is the
+        device and not a change of status: the key is made here, lasts for
+        this one step, is never offered to the step that chooses classes, and
+        nothing answers under it in the extract call, where the object stays
+        written inside the entity holding it.
+
+        Keyed by the entity and the slot together. Two entities may hold the
+        same class in the same slot and still state different things about it,
+        and one entity may hold a different class in each of two slots.
+        """
+        lineage = {name: tuple(values) for name, values in (request.parents or {}).items()}
+        found: dict[tuple[str, str], tuple[str, ...]] = {}
+        for entity in plan:
+            offered = available.get(entity.key)
+            if not offered:
+                continue
+            slots = _declared_slots(request.schema, request.branches, entity.classes, lineage)
+            for name in offered:
+                inner = _inner_properties(slots.get(name))
+                if inner:
+                    found[(entity.key, name)] = inner
+        return found
+
     def _ask_for(self, keys: list[str], missing: frozenset[str]) -> set[str]:
         """Resolve a required property the document does not fill.
 
@@ -922,22 +1013,98 @@ class ExtractionAgent:
     ) -> dict[str, tuple[str, ...]]:
         """Ask which of each entity's own properties the document fills.
 
-        One call for the whole plan, with one enumeration per entity. The
-        predecessor asked per entity in its construct step, which costs a call
-        per entity for an answer one schema can carry.
+        One call per distinct property set, which is one per class the plan
+        placed anything in, run together. Entities of one class are asked the
+        same question and share a definition; entities of different classes
+        do not, and putting them in one request sums their grammars: four
+        classes over nineteen entities was refused as too complex to compile
+        where each class on its own compiles. The calls do not depend on each
+        other, so they go out at once and cost one round trip.
 
         A name the entity cannot carry is dropped rather than repaired, the way
         :meth:`_select` drops a candidate outside the catalogue. The
         enumeration already said what was legal, and keeping the name would put
         a slot in the extract schema that no class on the shortlist declares.
+
+        An embedded object is packed rather than grouped. Two entities of a
+        class ask the same question, so a call per class is a call per
+        question; an object standing in a slot asks a question of its own, and
+        one call each turns a recipe page into twenty property calls where
+        three would do. They are packed to the same budget instead, which is a
+        sum over the request and the quantity that budget was measured in.
         """
         if not available:
             return {}
-        schema = property_schema(available, evidence=request.property_evidence)
-        prepared, _ = prepare(schema, self.profile, grounding=False)
+        planned = {entity.key for entity in plan}
+        grouped: dict[tuple[str, ...], dict[str, tuple[str, ...]]] = {}
+        for key, names in available.items():
+            if key in planned:
+                grouped.setdefault(tuple(names), {})[key] = names
+        batches = [part for names, subset in grouped.items() for part in _batched(subset, self._per_call(names))]
+        batches += _packed(
+            {key: names for key, names in available.items() if key not in planned},
+            self.profile.max_enumerated_slots,
+        )
+        if len(batches) == 1:
+            return self._ask_fillable(request, log, plan, available)
+        chosen: dict[str, tuple[str, ...]] = {}
+        answered: dict[str, list[Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(len(batches), 8)) as pool:
+            running = [pool.submit(self._ask_fillable, request, log, plan, subset) for subset in batches]
+            for finished in running:
+                chosen.update(finished.result())
+                answered.update(self.fillable_answer or {})
+        self.fillable_answer = answered
+        return {key: chosen.get(key, ()) for key in available}
+
+    def _per_call(self, names: tuple[str, ...]) -> int:
+        """How many entities offering these names fit in one request.
+
+        The compiler charges for the product of entities and names, so the
+        budget divides by the names rather than capping the entities: twelve
+        entities of sixty-two names compile and sixteen do not, where
+        sixty-four entities of five names do.
+        """
+        budget = self.profile.max_enumerated_slots
+        if budget is None or not names:
+            return len(names) or 1
+        return max(1, budget // len(names))
+
+    def _ask_fillable(
+        self,
+        request: ExtractionRequest,
+        log: CallLog,
+        plan: tuple[PlannedEntity, ...],
+        available: dict[str, tuple[str, ...]],
+    ) -> dict[str, tuple[str, ...]]:
+        """One fillable call, over the entities sharing a property set."""
+        schema = property_schema(available, evidence=request.property_evidence, flags=self.property_flags)
+        # Definitions prepared on their own, wrapper assembled after, for the
+        # reason the keyed extract does it: `prepare` inlines every `$ref` for
+        # a provider that cannot express `allOf`, and inlined these are one
+        # enumeration per entity again, which is the grammar Anthropic refused.
+        prepared = dict(schema)
+        prepared["$defs"] = {
+            name: prepare(definition, self.profile, grounding=False)[0] for name, definition in schema["$defs"].items()
+        }
         named = {entity.key: f"{_named(entity)}, {'/'.join(entity.classes)}" for entity in plan}
-        messages = build_property_messages(request, available, named)
-        response_format = prepared if self.enforcement.decode_constraint is not DecodeConstraint.NONE else None
+        # An embedded object is named by the entity and the slot it stands in,
+        # because the key alone says neither and the step is being asked what
+        # that object states rather than what its holder does.
+        for key in available:
+            holder, mark, slot = key.partition(_INSIDE_MARK)
+            if key not in named and mark and holder in named:
+                named[key] = f"the object written into {slot} of {named[holder]}"
+        # The classes the plan settled on and no others. The step is choosing
+        # between one class's properties, so the rest of the catalogue
+        # describes classes nothing on the plan can be.
+        placed = tuple(dict.fromkeys(name for entity in plan for name in entity.classes))
+        narrowed = self.enforcement.with_catalogue(placed or None) if placed else self.enforcement
+        messages = build_property_messages(
+            request, available, named, _reachable_by(plan, request), enforcement=narrowed, flags=self.property_flags
+        )
+        constrained = self.enforcement.decode_constraint is not DecodeConstraint.NONE and self.constrain_properties
+        response_format = prepared if constrained else None
 
         with log.timed("properties", self.client.model, attempt=1, schema_sha256=schema_hash(prepared)) as sink:
             reply = self.client.invoke(messages, response_format=response_format, strict=self.enforcement.decode_strict)
@@ -947,10 +1114,275 @@ class ExtractionAgent:
         # Kept so a caller can read what the step thought it was reading. The
         # answer is the names; this is the working behind them.
         self.fillable_answer = answered
+        for key, names in available.items():
+            loose = _named_in(answered.get(key) or ()) - set(names)
+            if loose:
+                self.properties_invented[key] = tuple(sorted(loose))
         return {
             key: tuple(name for name in names if name in _named_in(answered.get(key) or ()))
             for key, names in available.items()
         }
+
+    def _keyed_extract(
+        self,
+        request: ExtractionRequest,
+        log: CallLog,
+        plan: tuple[PlannedEntity, ...],
+        groups: dict[_Group, list[str]],
+        absorbed: dict[str, str],
+        selected: dict[str, tuple[str, ...]],
+        chosen: dict[str, tuple[str, ...]],
+        named: list[str],
+        text: str,
+    ) -> ExtractionResult:
+        """Fill the whole plan in one call, each entity under its own key.
+
+        The answer is an object whose keys are the ids the plan handed out and
+        whose values are that entity's own shape, shared through ``$defs``
+        where two entities were placed in the same class and asked for the
+        same properties.
+
+        This is what the array of entities under a union was doing badly. The
+        key is the id, so there is no id slot to enumerate and no way to
+        answer under an id the plan never issued, which the union shape did:
+        a call asked for one entity returned seven, six of them bare stubs
+        carrying a class it had not been asked about. There is no
+        discriminator to pick either, because the key already settled which
+        class the value takes.
+
+        And it is one call rather than one per group. Each value stays narrow,
+        which is the quantity Anthropic's constrained decoding is exponential
+        in: the array shape asking for the same twenty-six entities compiled
+        for six minutes and timed out, and this one answered in twenty-one
+        seconds.
+        """
+        required = _required_properties(request.schema)
+        asked: dict[str, tuple[str, ...]] = {}
+        defs: dict[str, dict[str, Any]] = {}
+        properties: dict[str, Any] = {}
+        placed: list[str] = []
+        shown: set[str] = set()
+        holding = _holding_objects(request)
+        for (classes, kept, held, chose), keys in groups.items():
+            # The properties the schema requires and the step did not choose,
+            # which a caller may be able to supply where the document cannot.
+            wanted = self._ask_for(keys, frozenset(required).difference(kept))
+            keep = set(kept) | set(held) | required.intersection(wanted)
+            narrowing = _within(chose, held, holding)
+            placed.extend(classes)
+            shown |= keep
+            shape = _trim_properties(request.schema, keep, narrowing) if self.close_properties else request.schema
+            base = (_entity_shapes(shape) or [{}])[0] if shape else {}
+            branches = (
+                _trim_branches(request.branches, keep, narrowing) if self.close_properties else request.branches
+            ) or {}
+            arms: list[dict[str, Any]] = []
+            # Every class the key may take, which is one per entity unless
+            # `shortlist_k` was raised. A key offered several becomes a union,
+            # and a union is what a provider charges for: seven keys over two
+            # or three candidates each compiled to a grammar Anthropic refused
+            # as too large, where the same plan committed to one class per key
+            # compiled at once. `prepare` would flatten the choice for that
+            # provider in any case, so carrying it costs the grammar and buys
+            # a discrimination the answer could not express.
+            offered = classes if self.profile.supports_any_of else classes[:1]
+            for name in offered:
+                slots = {
+                    key: value
+                    for key, value in {**(base.get("properties") or {}), **(branches.get(name) or {})}.items()
+                    if key not in _ID_KEYS
+                }
+                slots = {key: value for key, value in slots.items() if key not in _CLASS_KEYS}
+                identifier = f"{name}__{len(defs)}" if name in defs else name
+                defs[identifier] = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {_CLASS_KEYS[0]: {"type": "string", "const": name}, **slots},
+                    "required": list(dict.fromkeys([_CLASS_KEYS[0], *(k for k in kept if k in slots)])),
+                }
+                arms.append({"$ref": f"#/$defs/{identifier}"})
+            wrote = tuple(name for name in defs[identifier]["required"] if name not in _CLASS_KEYS)
+            for key in keys:
+                properties[key] = arms[0] if len(arms) == 1 else {"anyOf": list(arms)}
+                asked[key] = wrote
+        if not properties:
+            return ExtractionResult(
+                text=text, payload=None, calls=log, selected=selected, mentions=dict(self._mentions)
+            )
+
+        schema: dict[str, Any] = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Entities",
+            "description": "Each planned entity, under the id it was planned as.",
+            "type": "object",
+            "additionalProperties": False,
+            "$defs": defs,
+            "properties": properties,
+            "required": list(properties),
+        }
+        schema, unpinned = self._pin_references(schema, plan, request.ranges, request.parents)
+        # Each definition is prepared on its own and the wrapper assembled
+        # after. `prepare` inlines every `$ref` for a provider that cannot
+        # express `allOf`, which is right for an inheritance chain and wrong
+        # here: these refs are what keeps twenty entities of one class from
+        # being twenty copies of its object, and inlined they compiled into a
+        # grammar Anthropic refused as too large.
+        degradation = Degradation()
+        for name, definition in list(schema["$defs"].items()):
+            ready, cost = prepare(definition, self.profile, grounding=self.enforcement.grounding)
+            schema["$defs"][name] = ready
+            degradation = _added(degradation, cost)
+        # After the preparation and not before it, because `prepare` inlines
+        # every `$ref` for a provider that cannot express `allOf` and would
+        # put back what this just took out.
+        schema["$defs"] = _hoisted(schema["$defs"])
+        # Sized the way the property step is, and for the same budget: the
+        # compiler charges for keys times the slots each one reaches, and a
+        # link slot pinned to nineteen ids is nineteen of them. Nineteen keys
+        # over four classes was refused where the same keys in batches
+        # compile. The batches do not depend on each other, so they go
+        # together.
+        priced = {name: _grammar_cost(definition) for name, definition in schema["$defs"].items()}
+        batches = [
+            part
+            for subset in _by_class(properties).values()
+            for part in _within_budget(subset, priced, self.profile.max_enumerated_slots)
+        ]
+        narrowed = self.enforcement.with_catalogue(tuple(dict.fromkeys(placed)) or None).with_properties(shown)
+        digest = schema_hash(schema)
+
+        def ask(keys: list[str]) -> tuple[Any, list[Any], list[Any]]:
+            # The definitions this batch reaches and no others. A definition
+            # left behind is compiled whether or not anything references it,
+            # so carrying all of them makes every batch the whole grammar.
+            kept = _reachable_defs({name for key in keys for name in _referenced(properties[key])}, schema["$defs"])
+            part = {
+                **schema,
+                "$defs": {name: body for name, body in schema["$defs"].items() if name in kept},
+                "properties": {key: properties[key] for key in keys},
+                "required": list(keys),
+            }
+            messages = build_messages(
+                ExtractionRequest(
+                    document=request.document,
+                    schema=part if self.enforcement.schema_in_prompt else None,
+                    instruction=self._keyed_instruction(
+                        request, plan, {k: asked[k] for k in keys if k in asked}, absorbed
+                    ),
+                ),
+                narrowed,
+            )
+            response_format = part if self.enforcement.decode_constraint is not DecodeConstraint.NONE else None
+            answer: Any | None = None
+            for attempt in range(1, self.attempts + 1):
+                with log.timed("extract", self.client.model, attempt=attempt, schema_sha256=schema_hash(part)) as sink:
+                    reply = self.client.invoke(
+                        messages, response_format=response_format, strict=self.enforcement.decode_strict
+                    )
+                    sink.append(reply.usage or TokenUsage())
+                answer = reply.parsed if reply.parsed is not None else parse_json_answer(reply.text)
+                if answer is not None:
+                    break
+            return reply.text, _keyed_entities(answer, set(keys)), messages
+
+        def ask_splitting(keys: list[str]) -> tuple[Any, list[Any], list[Any]]:
+            """One batch, halved and retried where the provider will not
+            compile it.
+
+            A budget predicts the boundary and does not find it: the measured
+            one put nineteen keys one over, and the same schema with eighteen
+            compiled. Halving costs a wasted request and needs no model of
+            the provider, so it holds when the catalogue or the plan moves.
+            """
+            try:
+                return ask(keys)
+            except Exception as error:
+                if len(keys) < 2 or not _refused_to_compile(error):
+                    raise
+                half = len(keys) // 2
+                left, found_left, sent = ask_splitting(keys[:half])
+                _, found_right, _ = ask_splitting(keys[half:])
+                return left, [*found_left, *found_right], sent
+
+        merged: list[Any] = []
+        messages: list[Any] = []
+        if len(batches) == 1:
+            text, merged, messages = ask_splitting(list(batches[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(batches), 8)) as pool:
+                for answered, found, sent in pool.map(lambda batch: ask_splitting(list(batch)), batches):
+                    text, messages = answered, sent
+                    merged.extend(found)
+        links, dangling = _edges_of(merged, request.ranges)
+        return ExtractionResult(
+            text=text,
+            payload={"entities": merged} if merged else None,
+            calls=log,
+            degradation=degradation,
+            schema_sha256=digest,
+            prompt_sha256=prompt_hash(messages, fold_system=getattr(self.client, "fold_system", False)),
+            selected=selected,
+            mentions=dict(self._mentions),
+            properties_chosen=chosen,
+            named=named,
+            absorbed=absorbed,
+            links=links,
+            dangling=dangling,
+            unpinned=unpinned,
+            properties_invented=dict(self.properties_invented),
+        )
+
+    def _keyed_instruction(
+        self,
+        request: ExtractionRequest,
+        plan: tuple[PlannedEntity, ...],
+        asked: dict[str, tuple[str, ...]],
+        absorbed: dict[str, str] | None = None,
+    ) -> str:
+        """What the keyed call asks for, entity by entity.
+
+        What each key's definition requires, which is what the property step
+        chose plus whatever a rule outside it put back. Listing the step's own
+        answer instead would name a slot the schema no longer carries, or
+        carry one the instruction never named.
+
+        Entities another call fills are named too, as targets and not as
+        work. Splitting the plan puts an entity and the ones it points at in
+        different calls, and a call told to fill a reference with an id has to
+        know which id is which thing.
+        """
+        if request.instruction:
+            return request.instruction
+        lines: list[str] = []
+        elsewhere: list[str] = []
+        for entity in plan:
+            if entity.key in (absorbed or {}):
+                # Absorbed into a holder, so it is written inside that
+                # entity's value and has no key of its own to answer under.
+                continue
+            if entity.key not in asked:
+                elsewhere.append(_named(entity))
+                continue
+            properties = asked[entity.key]
+            wanted = ", ".join(properties) if properties else "no property value, the class only"
+            lines.append(f"{_named(entity)}: {wanted}")
+        listed = "\n".join(lines)
+        if elsewhere:
+            listed += (
+                "\n\nAnother call reports these. Point at them by id where a property takes one, "
+                "and do not report them here:\n" + "\n".join(elsewhere)
+            )
+        links = (
+            "Where a property points at another of these entities, give that entity's id as the value. "
+            if request.ranges
+            else ""
+        )
+        return (
+            "Read the document and fill in each entity below, under the id it is listed with. "
+            f"{links}"
+            "Where the document states more than one value for a property, give every one "
+            "of them.\n\nReport only these properties for them:\n" + listed
+        )
 
     def _extract_instruction(
         self,
@@ -1198,6 +1630,7 @@ class ExtractionAgent:
                 {name: branches[name] for name in branches if name in needed},
                 {name: values for name, values in lineage.items() if name in needed},
                 concrete=tuple(offered),
+                required=tuple(target.get("required") or ()),
             )
             if shared:
                 union.setdefault("properties", {}).update(shared)
@@ -1402,6 +1835,35 @@ _ID_KEYS = ("id", "@id", "entity_id", "key")
 
 _NAME_KEY = "name"
 
+_INSIDE_MARK = "__"
+
+
+def _inside_key(key: str, slot: str) -> str:
+    """How the property step names the object standing in one entity's slot.
+
+    A key of the step and not of the plan. It is minted for the one call that
+    asks what the object states and resolved back to the entity and the slot
+    straight after, so nothing downstream sees a second entity.
+    """
+    return f"{key}{_INSIDE_MARK}{slot}"
+
+
+def _by_holder(
+    invented: dict[str, tuple[str, ...]], available: dict[str, tuple[str, ...]]
+) -> dict[str, tuple[str, ...]]:
+    """What the property step invented, filed under the planned entity.
+
+    The step asks about an object standing in a slot under a key of its own,
+    and that key is the step's. Anything a caller reads afterwards is about
+    the plan, so a name invented inside an object is reported against the
+    entity holding it.
+    """
+    found: dict[str, tuple[str, ...]] = {}
+    for key, names in invented.items():
+        holder = key if key in available else key.partition(_INSIDE_MARK)[0]
+        found[holder] = tuple(dict.fromkeys(found.get(holder, ()) + names))
+    return found
+
 
 def _named(entity: PlannedEntity) -> str:
     """One planned entity as the fill prompt names it."""
@@ -1416,7 +1878,41 @@ def _is_entity_shape(node: Any) -> bool:
     return isinstance(properties, dict) and any(key in properties for key in _CLASS_KEYS)
 
 
-def _entity_shapes(schema: Any) -> list[dict[str, Any]]:
+def _added(into: Degradation, other: Degradation) -> Degradation:
+    """Two degradation reports summed, for a schema prepared in pieces."""
+    dropped = dict(into.dropped)
+    for keyword, count in other.dropped.items():
+        dropped[keyword] = dropped.get(keyword, 0) + count
+    return Degradation(
+        dropped=dropped,
+        refs_inlined=into.refs_inlined + other.refs_inlined,
+        recursion_cut=into.recursion_cut + other.recursion_cut,
+        made_required=into.made_required + other.made_required,
+        constraints_described=into.constraints_described + other.constraints_described,
+        semantics_dropped=into.semantics_dropped + other.semantics_dropped,
+        keywords_before=into.keywords_before + other.keywords_before,
+        keywords_after=into.keywords_after + other.keywords_after,
+    )
+
+
+def _keyed_entities(payload: Any, keys: set[str]) -> list[Any]:
+    """The keyed answer read back as the entity list the rest of this expects.
+
+    The key is the id, so it is written into the entity here rather than
+    asked for and checked. A key the plan never issued is dropped, which is
+    the ownership filter the grouped path runs after the fact.
+    """
+    if not isinstance(payload, dict):
+        return []
+    found: list[Any] = []
+    for key, value in payload.items():
+        if key not in keys or not isinstance(value, dict):
+            continue
+        found.append({_ID_KEYS[0]: key, **value})
+    return found
+
+
+def _entity_shapes(schema: Any, descend: bool = True) -> list[dict[str, Any]]:
     """Every object an entity may take, one per union branch.
 
     A union is recognised before the objects inside it, so pinning reaches all
@@ -1430,6 +1926,12 @@ def _entity_shapes(schema: Any) -> list[dict[str, Any]]:
     constraints the top-level shape gets. Stopping at the outermost match
     would leave its id unpinned and its reference slots open, and an id the
     plan never issued cannot be joined to anything.
+
+    ``descend`` turns that last part off, for a caller that has to tell an
+    outer shape from what is written inside it. A flat list cannot say which
+    slot held which object, and the two are not asked the same question: the
+    outer one is a planned entity and the inner one is an object standing in
+    one of its slots.
     """
     found: list[dict[str, Any]] = []
 
@@ -1445,7 +1947,7 @@ def _entity_shapes(schema: Any) -> list[dict[str, Any]]:
             if isinstance(branches, list) and any(_is_entity_shape(branch) for branch in branches):
                 found.extend(branch for branch in branches if _is_entity_shape(branch))
                 for branch in branches:
-                    if _is_entity_shape(branch):
+                    if descend and _is_entity_shape(branch):
                         visit(branch.get("properties"))
                 return
         if _is_entity_shape(node):
@@ -1453,7 +1955,8 @@ def _entity_shapes(schema: Any) -> list[dict[str, Any]]:
             # Its properties, because one of them may hold another entity.
             # The shape itself is recorded first, so an embedded entity is
             # pinned after the one holding it and never instead of it.
-            visit(node.get("properties"))
+            if descend:
+                visit(node.get("properties"))
             return
         for value in node.values():
             visit(value)
@@ -1468,6 +1971,13 @@ def _shape_properties(schema: Any) -> tuple[str, ...]:
     The class slot and the id slot are left out. Neither was ever the property
     step's to choose: the first is what the plan decided and the second is how
     the answer is joined back to it.
+
+    The objects written inside a shape are read too, because a schema may
+    declare a class's slots only there: an address written inside a person is
+    the one place ``streetAddress`` appears, and a planned address the step
+    could not be asked about is one the fill step has nothing to ask for. What
+    those names mean inside the object is a separate question, asked under the
+    slot that holds it: see :meth:`ExtractionAgent._inside_properties`.
     """
     names: list[str] = []
     for shape in _entity_shapes(schema):
@@ -1475,6 +1985,61 @@ def _shape_properties(schema: Any) -> tuple[str, ...]:
             if name not in _CLASS_KEYS and name not in _ID_KEYS and name not in names:
                 names.append(name)
     return tuple(names)
+
+
+def _inner_properties(slot: Any) -> tuple[str, ...]:
+    """The property names of the object written into this slot.
+
+    Empty where the slot holds no object, which is how a caller tells a slot
+    that carries an entity from one that names it.
+    """
+    names: list[str] = []
+    for shape in _entity_shapes(slot, descend=False):
+        for name in shape.get("properties") or {}:
+            if name not in _CLASS_KEYS and name not in _ID_KEYS and name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+def _lineage_first(classes: tuple[str, ...], lineage: dict[str, tuple[str, ...]]) -> list[str]:
+    """These classes and everything they inherit from, ancestors first.
+
+    A class that redefines a property it inherits has to win over the class it
+    inherits it from, so the ancestor is applied before it.
+    """
+    order: list[str] = []
+
+    def walk(name: str, seen: frozenset[str]) -> None:
+        if name in seen:
+            return
+        for parent in lineage.get(name, ()):
+            walk(parent, seen | {name})
+        if name not in order:
+            order.append(name)
+
+    for name in classes:
+        walk(name, frozenset())
+    return order
+
+
+def _declared_slots(
+    schema: Any,
+    branches: dict[str, dict[str, Any]] | None,
+    classes: tuple[str, ...],
+    lineage: dict[str, tuple[str, ...]],
+) -> dict[str, Any]:
+    """Every slot these classes offer, assembled as the extract call assembles it.
+
+    The flat answer shape first and the branch over it, which is the order
+    :meth:`ExtractionAgent._keyed_extract` merges them in: the shape holds one
+    definition per property name over every class at once, and the branch is
+    what this class narrows that name to.
+    """
+    shapes = _entity_shapes(schema, descend=False)
+    found: dict[str, Any] = dict(shapes[0].get("properties") or {}) if shapes else {}
+    for name in _lineage_first(classes, lineage) if branches else ():
+        found.update((branches or {}).get(name) or {})
+    return found
 
 
 def _required_properties(schema: Any) -> set[str]:
@@ -1519,24 +2084,98 @@ def _admitted_properties(
     return found
 
 
-def _trim_properties(schema: dict[str, Any] | None, keep: set[str]) -> dict[str, Any] | None:
-    """The answer shape with the slots the property step left out removed."""
+def _trim_properties(
+    schema: dict[str, Any] | None,
+    keep: set[str],
+    inside: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, Any] | None:
+    """The answer shape with the slots the property step left out removed,
+    and the ones it kept made required.
+
+    Required because the property step has already answered the question the
+    fill step would otherwise be left to decide again. It was asked which
+    properties the document states a value for and it named these, so a fill
+    call that may omit them asks the same question twice and takes the second
+    answer. Under a grammar the second answer is the cheap one: with only the
+    class and id slots required, the shortest valid entity is the empty one,
+    and claude-haiku-4-5 answered `{"type": "Recipe", "id": "e1"}` to a call
+    whose instruction named five properties and whose link slots were pinned
+    to the right targets, then twenty supplies carrying neither the name it
+    had chosen nor anything else.
+
+    The cost is the one the property step's own instruction already states: a
+    property named here and absent from the document has to be invented or
+    left empty. That is the trade the step is told it is making, and it is
+    the trade that makes a chosen property mean something.
+
+    ``inside`` narrows the object standing in a slot the same way, under the
+    names chosen for that object. Without it an embedded object keeps every
+    slot its class declares, which no step ever chose.
+
+    Keyed by the slot and never taken from ``keep``. A name the holder chose
+    says nothing about what the object written inside it states, and the two
+    vocabularies overlap: a Recipe choosing ``description`` would otherwise
+    require a description of the quantity in its yield.
+
+    Left out entirely, nothing inside is narrowed. A caller that names the
+    top-level properties has said nothing about what an object written inside
+    one carries, and reading that silence as "none of them" would empty the
+    object rather than leave it alone. A slot absent from a supplied map is
+    narrowed to nothing, because that map is an answer about every slot.
+    """
     if schema is None:
         return None
     trimmed = copy.deepcopy(schema)
-    for shape in _entity_shapes(trimmed):
+    for shape in _entity_shapes(trimmed, descend=False):
+        properties = shape.get("properties") or {}
+        kept: dict[str, Any] = {}
+        for name, definition in properties.items():
+            if name in _CLASS_KEYS or name in _ID_KEYS:
+                kept[name] = definition
+            elif name in keep:
+                kept[name] = definition
+                if inside is not None:
+                    _narrow_embedded(definition, set(inside.get(name, ())))
+        shape["properties"] = kept
+        already = shape.get("required") or []
+        shape["required"] = list(dict.fromkeys([*already, *(name for name in kept if name in keep)]))
+    return trimmed
+
+
+def _narrow_embedded(slot: Any, keep: set[str]) -> None:
+    """Narrow every object written into this slot, in place.
+
+    The class slot survives whatever is kept, because it is what the embedded
+    object's class is graded against and no step was ever asked about it.
+    """
+    for shape in _entity_shapes(slot):
         properties = shape.get("properties") or {}
         shape["properties"] = {
             name: definition
             for name, definition in properties.items()
             if name in keep or name in _CLASS_KEYS or name in _ID_KEYS
         }
-    return trimmed
+        already = shape.get("required") or []
+        shape["required"] = list(dict.fromkeys([*already, *(name for name in shape["properties"] if name in keep)]))
+
+
+def _narrowed_slot(definition: Any, keep: set[str]) -> Any:
+    """One slot, with whatever object is written into it narrowed to ``keep``.
+
+    A copy where there is something to narrow, because the branches belong to
+    the request and every group narrows them again to its own answer.
+    """
+    if not _holds_an_object(definition):
+        return definition
+    copied = copy.deepcopy(definition)
+    _narrow_embedded(copied, keep)
+    return copied
 
 
 def _trim_branches(
     branches: dict[str, dict[str, Any]] | None,
     keep: set[str],
+    inside: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """The union branches, narrowed the way the answer shape was.
 
@@ -1544,11 +2183,20 @@ def _trim_branches(
     answer shape no longer carries would put that property back on the union
     arm alone, and the difference between the arms would be a difference in
     what each was asked for.
+
+    Which is why ``inside`` is here too, read as :func:`_trim_properties`
+    reads it. The branch is what the extract call takes an embedded object's
+    body from, so a branch narrowed at the top level and left whole underneath
+    puts the full declared object back over the answer shape's trimmed one.
     """
     if not branches:
         return branches
     return {
-        name: {prop: definition for prop, definition in properties.items() if prop in keep}
+        name: {
+            prop: definition if inside is None else _narrowed_slot(definition, set(inside.get(prop, ())))
+            for prop, definition in properties.items()
+            if prop in keep
+        }
         for name, properties in branches.items()
     }
 
@@ -1573,10 +2221,263 @@ def _fillable_of(payload: Any, available: dict[str, tuple[str, ...]]) -> dict[st
             candidates.append(only)
     candidates.append(payload)
     for candidate in candidates:
-        found = {key: value for key, value in candidate.items() if key in available and isinstance(value, list)}
+        found = {
+            key: _stated_properties(value)
+            for key, value in candidate.items()
+            if key in available and isinstance(value, (list, dict))
+        }
+        found = {key: value for key, value in found.items() if value is not None}
         if found:
             return found
     return {}
+
+
+_REFUSALS = (
+    "too large",
+    "too complex",
+    "too many",
+    "exceeds the maximum",
+    "expected at most",
+    # Two hosts refuse a schema by answering HTTP 200 with an empty `choices`
+    # array and a fabricated usage of one token each way. There is no error to
+    # read, so the refusal arrives as whatever the client makes of an answer
+    # that is not there, and a runner files it as a dead deployment:
+    # llama-3.3-70b-instruct was written off here on exactly that reading and
+    # answers a 600-property schema in 104 seconds.
+    "no choices",
+)
+
+
+def _refused_to_compile(error: Exception) -> bool:
+    """Whether a provider rejected the grammar rather than the request.
+
+    Matched on the message because none of them carry a code for it. The
+    strings seen so far: `The compiled grammar is too large`, `Schema is too
+    complex for compilation`, `Schema is too complex.` and OpenAI's `Expected
+    at most 1000 enum values`.
+    """
+    said = str(error).lower()
+    return any(phrase in said for phrase in _REFUSALS)
+
+
+def _reachable_defs(names: set[str], defs: dict[str, Any]) -> set[str]:
+    """The definitions a batch needs, following references between them.
+
+    A hoisted body is referenced from inside another definition rather than
+    from a key, so narrowing a batch by its keys alone drops it and the
+    provider refuses the batch for a reference to something not in the
+    schema.
+    """
+    found = set(names)
+    queue = list(found)
+    while queue:
+        current = queue.pop()
+        body = defs.get(current)
+        if body is None:
+            continue
+        for name in _refs_within(body):
+            if name not in found:
+                found.add(name)
+                queue.append(name)
+    return found
+
+
+def _hoisted(defs: dict[str, Any]) -> dict[str, Any]:
+    """Each object body several definitions repeat, written once and referenced.
+
+    The class definitions are already shared through ``$defs`` and what they
+    hold is not, so the grammar carries an embedded object once per class able
+    to hold it: a quantity of a few hundred bytes cost over a kilobyte across
+    three definitions of one recipe page.
+
+    Only a body nested inside a definition, never a definition itself. A class
+    definition is an object with properties like any other, so hoisting on
+    shape alone leaves a ``$defs`` entry that is nothing but a ``$ref`` to
+    another, which OpenAI rejects as not a valid JSON Schema.
+
+    Compared as serialised text, so two bodies differing anywhere stay apart.
+    The same slot pinned to different ids is a different grammar, and sharing
+    it would offer one entity's slot the targets of another's.
+
+    A body is replaced wherever it stands and never descended into, so the one
+    copy in ``$defs`` keeps whatever it holds. The result is referenced from
+    inside a definition rather than from a key, which is what
+    :func:`_reachable_defs` is for.
+    """
+    counted: dict[str, int] = {}
+    for body in defs.values():
+        for node in _objects_within(body):
+            text = json.dumps(node, sort_keys=True)
+            counted[text] = counted.get(text, 0) + 1
+    repeated = sorted(text for text, count in counted.items() if count > 1)
+    if not repeated:
+        return defs
+    shared = {text: f"shared{number}" for number, text in enumerate(repeated, 1)}
+    hoisted = {name: _referencing(body, shared) for name, body in defs.items()}
+    for text, identifier in shared.items():
+        hoisted[identifier] = json.loads(text)
+    return hoisted
+
+
+def _objects_within(node: Any, root: bool = True) -> list[Any]:
+    """Every object body standing inside this one, at any depth.
+
+    The node it is called on is never one of them: see :func:`_hoisted` for
+    what happens to a definition that hoists itself.
+    """
+    found: list[Any] = []
+    if isinstance(node, dict):
+        if not root and node.get("type") == "object" and node.get("properties"):
+            found.append(node)
+        for value in node.values():
+            found.extend(_objects_within(value, root=False))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(_objects_within(value, root=False))
+    return found
+
+
+def _referencing(node: Any, shared: dict[str, str], root: bool = True) -> Any:
+    """This definition with every hoisted body replaced by a reference to it."""
+    if isinstance(node, dict):
+        if not root:
+            identifier = shared.get(json.dumps(node, sort_keys=True))
+            if identifier is not None:
+                return {"$ref": f"#/$defs/{identifier}"}
+        return {key: _referencing(value, shared, root=False) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_referencing(value, shared, root=False) for value in node]
+    return node
+
+
+def _refs_within(node: Any) -> set[str]:
+    """Every definition a subschema names, at any depth."""
+    if isinstance(node, dict):
+        found = set()
+        if isinstance(node.get("$ref"), str):
+            found.add(node["$ref"].rsplit("/", 1)[-1])
+        for value in node.values():
+            found |= _refs_within(value)
+        return found
+    if isinstance(node, list):
+        found = set()
+        for value in node:
+            found |= _refs_within(value)
+        return found
+    return set()
+
+
+def _referenced(reference: Any) -> set[str]:
+    """The definitions one key reaches, through a ref or a choice of them."""
+    if not isinstance(reference, dict):
+        return set()
+    arms = reference.get("anyOf") or reference.get("oneOf") or [reference]
+    return {str(arm["$ref"]).rsplit("/", 1)[-1] for arm in arms if isinstance(arm, dict) and "$ref" in arm}
+
+
+def _by_class(properties: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The keys grouped by the class their definition is for.
+
+    One call per class rather than one for the whole plan. Entities of a class
+    share its cheap definitions and entities of different classes do not, so
+    one request carries every class's grammar at once: on one recipe page that
+    was seventeen definitions, nine of them one to three kilobytes and most
+    serving a single key, where the largest class on its own is a third of the
+    whole. The definitions differ within a class too, because each entity was
+    asked for what it chose, and splitting distributes those rather than
+    merging them: merging would offer an entity a property it did not choose.
+    """
+    grouped: dict[str, dict[str, Any]] = {}
+    for key, reference in properties.items():
+        names = sorted(_referenced(reference))
+        grouped.setdefault(names[0].split("__")[0] if names else "", {})[key] = reference
+    return grouped
+
+
+def _grammar_cost(definition: dict[str, Any]) -> int:
+    """What one entity's shape costs the compiler, roughly.
+
+    A slot pinned to nineteen ids is nineteen alternatives, not one property,
+    so counting properties misses where the cost is: the definitions that
+    broke a request were narrow and reached wide enumerations.
+    """
+    cost = 0
+    for slot in (definition.get("properties") or {}).values():
+        inner = slot.get("items", slot) if isinstance(slot, dict) else {}
+        cost += max(1, len(inner.get("enum") or ())) if isinstance(inner, dict) else 1
+    return max(1, cost)
+
+
+def _within_budget(properties: dict[str, Any], priced: dict[str, int], budget: int | None) -> list[dict[str, Any]]:
+    """The keys split into requests the provider will compile, greedily."""
+    if budget is None:
+        return [properties]
+    batches: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    spent = 0
+    for key, reference in properties.items():
+        cost = max((priced.get(name, 1) for name in _referenced(reference)), default=1)
+        if current and spent + cost > budget:
+            batches.append(current)
+            current, spent = {}, 0
+        current[key] = reference
+        spent += cost
+    if current:
+        batches.append(current)
+    return batches or [properties]
+
+
+def _batched(subset: dict[str, tuple[str, ...]], size: int) -> list[dict[str, tuple[str, ...]]]:
+    """One class's entities split into requests the provider will compile."""
+    keys = list(subset)
+    return [{key: subset[key] for key in keys[at : at + size]} for at in range(0, len(keys), size)] or [subset]
+
+
+def _packed(subset: dict[str, tuple[str, ...]], budget: int | None) -> list[dict[str, tuple[str, ...]]]:
+    """Keys offering different property sets, filled into as few requests as fit.
+
+    The compiler charges for the product of keys and the names each one
+    offers, and that product is one sum over the whole request rather than one
+    per set, which is what :attr:`ProviderProfile.max_enumerated_slots`
+    measures. So keys that ask unrelated questions may still share a call as
+    long as the sum stays under it.
+
+    Ordered by the property set, so two keys offering the same names land
+    together and share the one definition :func:`property_schema` writes for
+    them.
+    """
+    if not subset:
+        return []
+    if budget is None:
+        return [subset]
+    batches: list[dict[str, tuple[str, ...]]] = []
+    current: dict[str, tuple[str, ...]] = {}
+    spent = 0
+    for key, names in sorted(subset.items(), key=lambda item: (item[1], item[0])):
+        cost = len(names) or 1
+        if current and spent + cost > budget:
+            batches.append(current)
+            current, spent = {}, 0
+        current[key] = names
+        spent += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _stated_properties(answered: Any) -> list[Any] | None:
+    """One entity's answer as a list of names, whichever form it came in.
+
+    The flag form answers an object of booleans, one per property, so the
+    names are the keys it marked true. Read here rather than at the call site
+    so the rest of the step sees one shape and the form stays a question
+    about what was asked, not about what the answer means.
+    """
+    if isinstance(answered, list):
+        return answered
+    if isinstance(answered, dict):
+        return [name for name, stated in answered.items() if stated is True]
+    return None
 
 
 def _named_in(answered: Any) -> set[str]:
@@ -1642,6 +2543,21 @@ def _descends(name: str, admitted: set[str], lineage: dict[str, tuple[str, ...]]
         seen.add(current)
         queue.extend(lineage.get(current, ()))
     return False
+
+
+def _reachable_by(plan: tuple[PlannedEntity, ...], request: ExtractionRequest) -> dict[str, tuple[str, ...]]:
+    """Per node-valued property, the planned entities its range admits.
+
+    The same question :func:`_compatible_ids` answers for the fill step, asked
+    one step earlier so the step choosing properties can see it. Keyed by
+    property name alone, which is how ``request.ranges`` is keyed: what a
+    reference slot may hold is settled by the range and the plan, not by the
+    class that happens to declare the property.
+    """
+    if not plan or not request.ranges:
+        return {}
+    lineage = request.parents or {}
+    return {name: _compatible_ids(plan, ranges, lineage) for name, ranges in request.ranges.items()}
 
 
 def _compatible_ids(
@@ -1763,6 +2679,45 @@ def _circular(holders: dict[str, str]) -> set[str]:
     return found
 
 
+def _holding_objects(request: ExtractionRequest) -> set[str]:
+    """Every slot an object may be written into, from the shape or a branch.
+
+    Both, because a branch may narrow a property to an object the flat answer
+    shape declares as something else, and a slot missed here is one nothing
+    narrows.
+    """
+    found = _embedded_properties(request.schema)
+    for branch in (request.branches or {}).values():
+        found |= {
+            name
+            for name, slot in branch.items()
+            if name not in _CLASS_KEYS and name not in _ID_KEYS and _holds_an_object(slot)
+        }
+    return found
+
+
+def _within(
+    chose: tuple[tuple[str, tuple[str, ...]], ...],
+    held: tuple[str, ...],
+    holding: set[str],
+) -> dict[str, tuple[str, ...]]:
+    """What each embedded slot keeps inside it, for one extract call.
+
+    The names the property step chose for the object standing there, plus
+    whatever an absorbed entity fills. Which slot absorbed it is not recorded,
+    so those names go to every slot that can hold an object: see
+    :func:`_absorbed_by` for why only one of them can have, and
+    :func:`_inside` for why leaving them out empties the object the holder was
+    told to write.
+
+    Every such slot is in the answer, including the ones nothing was chosen
+    for. The map is read as the step's answer about all of them, so a slot
+    left out of it would be left alone rather than emptied.
+    """
+    chosen = dict(chose)
+    return {slot: tuple(dict.fromkeys((*held, *chosen.get(slot, ())))) for slot in holding | set(chosen)}
+
+
 def _inside(absorbed: dict[str, str], filling: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
     """The properties each holder's call fills on the entities it absorbs.
 
@@ -1792,6 +2747,12 @@ def _edges_of(
     entity an embedding absorbed was reported, under the id it was planned
     under, and reading the top level alone would call every edge reaching it a
     miss.
+
+    So is what an embedded object states. The object is where an entity is
+    written, and an entity written in place points at others: a supply names
+    the product it is a quantity of. Reading the top level alone would leave
+    that product with nothing pointing at it in the record while the answer
+    points at it.
     """
     if not ranges:
         return [], []
@@ -1799,19 +2760,38 @@ def _edges_of(
     links: list[Edge] = []
     dangling: list[Edge] = []
     for entity in entities:
-        source = _entity_id(entity)
-        if source is None:
-            continue
-        for name in ranges:
-            value = entity.get(name)
-            for item in value if isinstance(value, list) else [value]:
-                if not isinstance(item, str) or not item.strip():
-                    continue
-                edge = Edge(source=source, prop=name, target=item.strip())
-                links.append(edge)
-                if edge.target not in emitted:
-                    dangling.append(edge)
+        for source, node in _stated_objects(entity):
+            for name in ranges:
+                value = node.get(name)
+                for item in value if isinstance(value, list) else [value]:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    edge = Edge(source=source, prop=name, target=item.strip())
+                    links.append(edge)
+                    if edge.target not in emitted:
+                        dangling.append(edge)
     return links, dangling
+
+
+def _stated_objects(node: Any, source: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """Each object an answered entity holds, with the id an edge from it starts at.
+
+    Its own id where it states one and the holder's otherwise, which is the
+    reading :func:`_emitted_ids` already takes of an id written inside an
+    entity: the object is a thing something may point at, so it is also a
+    thing something may be pointed at from.
+    """
+    found: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(node, dict):
+        here = _entity_id(node) or source
+        if here is not None:
+            found.append((here, node))
+        for value in node.values():
+            found.extend(_stated_objects(value, here))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(_stated_objects(value, source))
+    return found
 
 
 def _class_of(entity: dict[str, Any]) -> str | None:
@@ -1894,19 +2874,48 @@ def _entities_of(payload: Any) -> list[Any]:
     started another answering ``{"EntityCandidates": [...]}``, correct entities
     under a key no list could hold. So a lone key whose value is a list of
     objects is read as the wrapper it plainly is.
+
+    A list encoded as a string is read as a list. claude-sonnet-5 answers the
+    plan step with ``{"entities": "[{\\"mention\\": ...}]"}`` often enough to
+    end a run: the entities are right and the array is JSON inside a JSON
+    string, so a reader taking the declared type at its word plans nothing and
+    the chain stops after one call. Only where the string parses to a list of
+    objects, so a model that genuinely answered with prose still reads as the
+    failure it is.
     """
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
         for wrapper in ("entities", "instances", "items", "results"):
-            value = payload.get(wrapper)
-            if isinstance(value, list):
-                return value
+            found = _as_entity_list(payload.get(wrapper))
+            if found is not None:
+                return found
         if len(payload) == 1:
-            only = next(iter(payload.values()))
-            if isinstance(only, list) and all(isinstance(item, dict) for item in only):
+            only = _as_entity_list(next(iter(payload.values())))
+            if only is not None and all(isinstance(item, dict) for item in only):
                 return only
     return []
+
+
+def _as_entity_list(value: Any) -> list[Any] | None:
+    """``value`` as a list, unwrapping one level of JSON string encoding.
+
+    The array is read and whatever follows it is dropped. The answer this is
+    for is not a quoted array but a quoted object with the opening brace
+    eaten: the string runs ``[{...}]}``, so a parser asked for the whole of it
+    fails on the brace and the entities are lost over a character the model
+    wrote on the wrong side of a quote.
+    """
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip().startswith("["):
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(value.strip())
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+            return parsed
+    return None
 
 
 def _find_entity_items(schema: Any) -> dict[str, Any] | None:

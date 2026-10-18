@@ -430,11 +430,22 @@ def _property_item(names: list[str], evidence: bool) -> dict[str, Any]:
     }
 
 
-_BARE = bool(os.environ.get("OOLD_BARE_OFFER"))
-"""Whether the offer carries only names and readings, the catalogue being
-the place a property is defined. A measurement switch: the offer is 80 per
-cent of the fillable message and most of it is description the entry above
-already carries."""
+_BARE_OFFER = "OOLD_BARE_OFFER"
+
+
+def _bare() -> bool:
+    """Whether the offer carries only names and readings, the catalogue being
+    the place a property is defined.
+
+    A measurement switch: the offer is 80 per cent of the fillable message and
+    most of it is description the entry above already carries.
+
+    Read per call and not at import. A switch read once at import is set by
+    whichever process imported the module first, so a run that exports it and
+    a test that monkeypatches it both see the value they did not set.
+    """
+    return bool(os.environ.get(_BARE_OFFER))
+
 
 _BUDGET = 320
 """How much of a description an offer line may carry.
@@ -505,7 +516,7 @@ def build_property_messages(
         # step chose from the 81 that did.
         # The catalogue states every property; whether the offer restates it
         # is a question with an answer, so it is a switch and not a choice.
-        gloss = "" if _BARE else _gloss(described.get(name) or described.get(name.rsplit(".", 1)[-1]))
+        gloss = "" if _bare() else _gloss(described.get(name) or described.get(name.rsplit(".", 1)[-1]))
         text = f"  {name}: {gloss}" if gloss else f"  {name}"
         return f"{text} ({under[name]})" if name in under else text
 

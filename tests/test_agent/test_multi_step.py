@@ -1920,6 +1920,52 @@ class TestWhatTheEnumerationIsBuying:
         assert agent(client).run(request()).properties_invented == {}
 
 
+class TestAnAnswerKeyedByAClassNobodyOffered:
+    """The other way the step's answer is lost whole.
+
+    A property outside the offer is dropped and counted. A class outside it
+    takes everything under it, because the reader finds no offered class in
+    the object and falls back to reading the object itself as a list, which a
+    dict never is. Nothing moved, so nothing said so.
+    """
+
+    MISFILED = {"fillable": {"e1": {"Sparkle": ["name", "worksFor"]}, "e2": {"Organization": ["name"]}}}
+
+    def test_the_class_is_recorded(self):
+        client = MultiStepClient(fillable=self.MISFILED)
+        result = agent(client, constrain_properties=False).run(request())
+        assert result.classes_misfiled == {"e1": ("Sparkle",)}
+
+    def test_the_entity_states_nothing(self):
+        """Pinned so the diagnostic is read beside the loss it explains."""
+        client = MultiStepClient(fillable=self.MISFILED)
+        result = agent(client, constrain_properties=False).run(request())
+        assert result.properties_chosen.get("e1", ()) == ()
+
+    def test_an_answer_under_an_offered_class_records_nothing(self):
+        client = MultiStepClient()
+        assert agent(client).run(request()).classes_misfiled == {}
+
+
+class TestWhatOneEntityCostsTheCompiler:
+    """A name two candidate classes share is one slot, not two.
+
+    Summed per class, an entity offered the same properties as either of two
+    classes was charged twice for each, which halves the budget and splits a
+    request that would have compiled.
+    """
+
+    def test_a_name_both_classes_offer_is_counted_once(self):
+        from oold.agent.extraction import _offered_names
+
+        assert _offered_names({"Person": ("name", "jobTitle"), "Thing": ("name",)}) == ("name", "jobTitle")
+
+    def test_an_offer_with_no_classes_costs_nothing(self):
+        from oold.agent.extraction import _offered_names
+
+        assert _offered_names({}) == ()
+
+
 class TestTheAnswerFormIsSaidInWords:
     """A condition that sends no schema leaves the words the only place the
     form is stated. Asked for flags with the grammar off, the property step

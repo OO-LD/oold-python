@@ -173,6 +173,14 @@ class ExtractionResult:
     Always zero while a grammar binds the enumeration, which is the point: it
     is what the enumeration was buying, and it can only be counted by asking
     the same question without one."""
+    classes_misfiled: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """The classes the property step keyed its answer by that were not offered.
+
+    A property outside the offer is dropped and counted in
+    :attr:`properties_invented`; a class outside it costs the entity its whole
+    answer, because nothing under an unoffered key is read. Recorded so the
+    two failures are told apart rather than both reading as an entity that
+    said nothing."""
     properties_chosen: dict[str, tuple[str, ...]] = field(default_factory=dict)
     """The properties the property step kept, per entity.
 
@@ -211,6 +219,7 @@ class ExtractionResult:
             "selected": {k: list(v) for k, v in self.selected.items()},
             "mentions": dict(self.mentions),
             "properties_chosen": {k: list(v) for k, v in self.properties_chosen.items()},
+            "classes_misfiled": {k: list(v) for k, v in self.classes_misfiled.items()},
             "named": list(self.named),
             "absorbed": dict(self.absorbed),
             "dropped": list(self.dropped),
@@ -261,7 +270,14 @@ class ExtractionAgent:
         caller has to guess at."""
         self._chosen_per_class: dict[str, dict[str, tuple[str, ...]]] = {}
         self.properties_invented: dict[str, tuple[str, ...]] = {}
-        """Every escalation, in order, whether or not it was answered."""
+        """Properties the step named that were never offered to it, per entity."""
+        self.classes_misfiled: dict[str, tuple[str, ...]] = {}
+        """Classes the step keyed its answer by that were never offered, per entity.
+
+        The other way an answer can be lost whole. A property outside the
+        offer is dropped and counted; a class outside it takes the entity's
+        whole answer with it, because nothing under an unoffered key is read
+        and the fallback reading of a dict yields no names at all."""
         self.supplied: dict[str, dict[str, Any]] = {}
         """What the caller answered, per entity."""
         self.enforcement = enforcement
@@ -347,12 +363,17 @@ class ExtractionAgent:
         request: ExtractionRequest,
         plan: tuple[PlannedEntity, ...],
         log: CallLog | None = None,
-    ) -> dict[str, tuple[str, ...]]:
+    ) -> dict[str, dict[str, tuple[str, ...]]]:
         """Step two on its own: which of those properties the document fills.
 
         ``plan`` is whatever the caller has. A benchmark hands it the true
         classes so the step is scored on its own question rather than on the
         one before it.
+
+        Keyed by entity and then by candidate class, because a shortlist of
+        two offers two different property sets and an answer pooled across
+        them cannot say which set it was answering. The names are dotted leaf
+        paths wherever a slot holds an object, since that is what was offered.
         """
         return self._choose_properties(
             request,
@@ -896,6 +917,7 @@ class ExtractionAgent:
             for key, value in chosen.items()
         }
         last.properties_invented = dict(self.properties_invented)
+        last.classes_misfiled = dict(self.classes_misfiled)
         last.named = named
         last.absorbed = absorbed
         last.links = links
@@ -1038,8 +1060,8 @@ class ExtractionAgent:
         request: ExtractionRequest,
         log: CallLog,
         plan: tuple[PlannedEntity, ...],
-        available: dict[str, tuple[str, ...]],
-    ) -> dict[str, tuple[str, ...]]:
+        available: dict[str, dict[str, tuple[str, ...]]],
+    ) -> dict[str, dict[str, tuple[str, ...]]]:
         """Ask which of each entity's own properties the document fills.
 
         One call per distinct property set, which is one per class the plan
@@ -1074,7 +1096,7 @@ class ExtractionAgent:
         batches = [
             part
             for shape, subset in grouped.items()
-            for part in _batched(subset, self._per_call(tuple(name for _, names in shape for name in names)))
+            for part in _batched(subset, self._per_call(_offered_names(dict(shape))))
         ]
         batches += _packed(
             {key: per_class for key, per_class in available.items() if key not in planned},
@@ -1083,13 +1105,13 @@ class ExtractionAgent:
         if len(batches) == 1:
             return self._ask_fillable(request, log, plan, available)
         chosen: dict[str, dict[str, tuple[str, ...]]] = {}
-        answered: dict[str, dict[str, list[Any]]] = {}
+        # The working is merged inside the call, so reading it back here would
+        # race: every batch writes the same attribute and the loop would read
+        # whichever one had finished rather than the one it just waited for.
         with ThreadPoolExecutor(max_workers=min(len(batches), 8)) as pool:
             running = [pool.submit(self._ask_fillable, request, log, plan, subset) for subset in batches]
             for finished in running:
                 chosen.update(finished.result())
-                answered.update(self.fillable_answer or {})
-        self.fillable_answer = answered
         return {key: chosen.get(key, {}) for key in available}
 
     def _per_call(self, names: tuple[str, ...]) -> int:
@@ -1099,6 +1121,9 @@ class ExtractionAgent:
         budget divides by the names rather than capping the entities: twelve
         entities of sixty-two names compile and sixteen do not, where
         sixty-four entities of five names do.
+
+        ``names`` is the distinct offer, from :func:`_offered_names`, since a
+        name two candidate classes share is one slot in the enumeration.
         """
         budget = self.profile.max_enumerated_slots
         if budget is None or not names:
@@ -1162,10 +1187,15 @@ class ExtractionAgent:
             reply = self.client.invoke(messages, response_format=response_format, strict=self.enforcement.decode_strict)
             sink.append(reply.usage or TokenUsage())
 
-        answered = _fillable_of(reply.parsed if reply.parsed is not None else parse_json_answer(reply.text), available)
+        answered, misfiled = _fillable_of(
+            reply.parsed if reply.parsed is not None else parse_json_answer(reply.text), available
+        )
         # Kept so a caller can read what the step thought it was reading. The
-        # answer is the names; this is the working behind them.
-        self.fillable_answer = answered
+        # answer is the names; this is the working behind them. Merged rather
+        # than assigned, because the batches that call this run together and
+        # the last one to finish would otherwise be the only one recorded.
+        self.fillable_answer = {**(self.fillable_answer or {}), **answered}
+        self.classes_misfiled.update(misfiled)
         for key, per_class in available.items():
             held = answered.get(key) or {}
             offered = {name for names in per_class.values() for name in names}
@@ -1260,10 +1290,15 @@ class ExtractionAgent:
                 # product, because the only branch carrying what the prose
                 # demanded was the one that declares it.
                 per_class = self._chosen_per_class.get(keys[0]) or {}
-                # A name the step chose for this class, or one the pipeline
-                # added for every class: a mention kept as `name` and a
-                # property the schema requires belong on each arm, where a
-                # property chosen against one candidate belongs only on it.
+                # A name the step chose for this class, or one no class
+                # claimed: a mention kept as `name` and a property the schema
+                # requires belong on each arm, where a property chosen against
+                # one candidate belongs only on it.
+                #
+                # This narrows `required` and nothing else, so a profile that
+                # requires every property puts the rest back and the arms end
+                # up identical again. On such a provider the per-class answer
+                # still decides which slots exist, and only the demand is lost.
                 added = set(kept) - {held for names in per_class.values() for held in names}
                 mine = [k for k in kept if k in set(per_class.get(name, ())) | added] if per_class else None
                 held = {**(base.get("properties") or {}), **(branches.get(name) or {})}
@@ -1435,6 +1470,7 @@ class ExtractionAgent:
             dangling=dangling,
             unpinned=unpinned,
             properties_invented=dict(self.properties_invented),
+            classes_misfiled=dict(self.classes_misfiled),
         )
 
     def _keyed_instruction(
@@ -1943,33 +1979,6 @@ _NAME_KEY = "name"
 _INSIDE_MARK = "__"
 
 
-def _inside_key(key: str, slot: str) -> str:
-    """How the property step names the object standing in one entity's slot.
-
-    A key of the step and not of the plan. It is minted for the one call that
-    asks what the object states and resolved back to the entity and the slot
-    straight after, so nothing downstream sees a second entity.
-    """
-    return f"{key}{_INSIDE_MARK}{slot}"
-
-
-def _by_holder(
-    invented: dict[str, tuple[str, ...]], available: dict[str, tuple[str, ...]]
-) -> dict[str, tuple[str, ...]]:
-    """What the property step invented, filed under the planned entity.
-
-    The step asks about an object standing in a slot under a key of its own,
-    and that key is the step's. Anything a caller reads afterwards is about
-    the plan, so a name invented inside an object is reported against the
-    entity holding it.
-    """
-    found: dict[str, tuple[str, ...]] = {}
-    for key, names in invented.items():
-        holder = key if key in available else key.partition(_INSIDE_MARK)[0]
-        found[holder] = tuple(dict.fromkeys(found.get(holder, ()) + names))
-    return found
-
-
 def _named(entity: PlannedEntity) -> str:
     """One planned entity as the fill prompt names it."""
     return f'{entity.key} ("{entity.mention}")' if entity.mention else entity.key
@@ -2317,12 +2326,6 @@ def _objects_at(slot: Any) -> list[dict[str, Any]]:
     if isinstance(slot.get("properties"), dict):
         return [slot]
     return [found for key in ("items", "anyOf", "oneOf") if key in slot for found in _objects_at(slot[key])]
-    # Nothing kept here is made required. Whether a document states a
-    # property of an object is a claim about one of them, and the objects
-    # do not exist until the answer does: a page giving a quantity for one
-    # ingredient and not the next would have to invent the second. Both
-    # subsets leave a per-object way out, null where every property is
-    # made required and absence where they are not.
 
 
 def _narrowed_slot(definition: Any, keep: set[str]) -> Any:
@@ -2330,6 +2333,13 @@ def _narrowed_slot(definition: Any, keep: set[str]) -> Any:
 
     A copy where there is something to narrow, because the branches belong to
     the request and every group narrows them again to its own answer.
+
+    Nothing kept is made required. Whether a document states a property of an
+    object is a claim about one of them, and the objects do not exist until
+    the answer does: a page giving a quantity for one ingredient and not the
+    next would have to invent the second. Both subsets leave a per-object way
+    out, null where every property is made required and absence where they
+    are not.
     """
     if not _holds_an_object(definition):
         return definition
@@ -2367,6 +2377,20 @@ def _trim_branches(
     }
 
 
+def _misfiled(value: Any, offered: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """The classes an answer keyed itself by that were never offered.
+
+    A dict naming only classes outside the offer reads as an answer to a
+    question nobody asked, and :func:`_per_class` then falls back to reading
+    the whole object as one list, which a dict never is. The entity ends up
+    stating nothing, the extract call demands nothing of it, and no counter
+    moves. Recorded so a trace can show it.
+    """
+    if not isinstance(value, dict) or any(cls in value for cls in offered):
+        return ()
+    return tuple(sorted(str(key) for key in value))
+
+
 def _per_class(value: Any, offered: dict[str, tuple[str, ...]]) -> dict[str, list[Any]]:
     """One entity's answer, read as a list per class it could be."""
     if isinstance(value, dict) and any(cls in value for cls in offered):
@@ -2375,7 +2399,9 @@ def _per_class(value: Any, offered: dict[str, tuple[str, ...]]) -> dict[str, lis
     return dict.fromkeys(offered, stated)
 
 
-def _fillable_of(payload: Any, available: dict[str, dict[str, tuple[str, ...]]]) -> dict[str, dict[str, list[Any]]]:
+def _fillable_of(
+    payload: Any, available: dict[str, dict[str, tuple[str, ...]]]
+) -> tuple[dict[str, dict[str, list[Any]]], dict[str, tuple[str, ...]]]:
     """The property lists in an answer, whatever the model called the wrapper.
 
     One list per class the entity could be. An answer that gives a bare list
@@ -2388,9 +2414,13 @@ def _fillable_of(payload: Any, available: dict[str, dict[str, tuple[str, ...]]])
     answer itself. The same allowance :func:`_entities_of` makes, and for the
     same observation: giving a schema a title stopped one provider rejecting it
     and started another answering under that title.
+
+    Returns the answer and, beside it, the classes each entity keyed itself by
+    that were never offered, which is the one reading that loses everything
+    without moving a counter.
     """
     if not isinstance(payload, dict):
-        return {}
+        return {}, {}
     candidates: list[dict[str, Any]] = []
     inner = payload.get("fillable")
     if isinstance(inner, dict):
@@ -2401,15 +2431,13 @@ def _fillable_of(payload: Any, available: dict[str, dict[str, tuple[str, ...]]])
             candidates.append(only)
     candidates.append(payload)
     for candidate in candidates:
-        found = {
-            key: _per_class(value, available[key])
-            for key, value in candidate.items()
-            if key in available and isinstance(value, (list, dict))
-        }
+        taken = {key: value for key, value in candidate.items() if key in available and isinstance(value, (list, dict))}
+        found = {key: _per_class(value, available[key]) for key, value in taken.items()}
         found = {key: value for key, value in found.items() if value is not None}
         if found:
-            return found
-    return {}
+            misfiled = {key: names for key, value in taken.items() if (names := _misfiled(value, available[key]))}
+            return found, misfiled
+    return {}, {}
 
 
 _REFUSALS = (
@@ -2607,13 +2635,26 @@ def _within_budget(properties: dict[str, Any], priced: dict[str, int], budget: i
     return batches or [properties]
 
 
-def _batched(subset: dict[str, tuple[str, ...]], size: int) -> list[dict[str, tuple[str, ...]]]:
+def _offered_names(per_class: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """What one entity's offer costs the compiler, counted once per name.
+
+    A name two candidate classes both declare is one slot in the enumeration
+    and not two. Summed per class instead, an entity offered the same sixteen
+    properties as either of two classes was charged thirty-two, which halves
+    the budget and splits a request that would have compiled.
+    """
+    return tuple(dict.fromkeys(name for names in per_class.values() for name in names))
+
+
+def _batched(subset: dict[str, dict[str, tuple[str, ...]]], size: int) -> list[dict[str, dict[str, tuple[str, ...]]]]:
     """One class's entities split into requests the provider will compile."""
     keys = list(subset)
     return [{key: subset[key] for key in keys[at : at + size]} for at in range(0, len(keys), size)] or [subset]
 
 
-def _packed(subset: dict[str, tuple[str, ...]], budget: int | None) -> list[dict[str, tuple[str, ...]]]:
+def _packed(
+    subset: dict[str, dict[str, tuple[str, ...]]], budget: int | None
+) -> list[dict[str, dict[str, tuple[str, ...]]]]:
     """Keys offering different property sets, filled into as few requests as fit.
 
     The compiler charges for the product of keys and the names each one
@@ -2630,11 +2671,11 @@ def _packed(subset: dict[str, tuple[str, ...]], budget: int | None) -> list[dict
         return []
     if budget is None:
         return [subset]
-    batches: list[dict[str, tuple[str, ...]]] = []
-    current: dict[str, tuple[str, ...]] = {}
+    batches: list[dict[str, dict[str, tuple[str, ...]]]] = []
+    current: dict[str, dict[str, tuple[str, ...]]] = {}
     spent = 0
-    for key, names in sorted(subset.items(), key=lambda item: (item[1], item[0])):
-        cost = len(names) or 1
+    for key, names in sorted(subset.items(), key=lambda item: (_offered_names(item[1]), item[0])):
+        cost = len(_offered_names(names)) or 1
         if current and spent + cost > budget:
             batches.append(current)
             current, spent = {}, 0
@@ -2754,7 +2795,10 @@ def _with_implied_links(
         for cls, paths in per_class.items():
             held = list(paths)
             offered = (available.get(key) or {}).get(cls, ())
-            for under in {prefix for path in paths for prefix in _prefixes(path)}:
+            # Ordered, not a set: the result is part of the key the extract
+            # groups by, so a set's iteration order makes two identical runs
+            # group differently and send a different number of calls.
+            for under in dict.fromkeys(prefix for path in paths for prefix in _prefixes(path)):
                 for other in offered:
                     if not other.startswith(f"{under}.") or "." in other[len(under) + 1 :]:
                         continue

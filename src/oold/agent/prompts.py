@@ -459,6 +459,36 @@ on hundreds of paths.
 """
 
 
+def _described_as(path: str, described: Mapping[str, str]) -> str | None:
+    """What a dotted path says about itself, read from the nearest statement.
+
+    The text is keyed by property and the offer is a path, so a reading has to
+    be looked up along the path rather than at one end of it. Four places, in
+    this order: the whole path, then each object it was reached through from
+    the innermost outward, by path and then by name, then the leaf's own name.
+
+    The order is what makes a profile's refinement reach the model at all.
+    `weight.value` and `supply.requiredQuantity.value` are both "The numeric
+    value of the quantity" under the leaf's own entry, which is the vocabulary
+    describing a number; the sentence that tells one from the other, that a
+    weight is what the thing itself weighs and a required quantity is how much
+    of it something else needs, is written against the object and not against
+    its leaves. Looked up leaf first, the two paths carrying the whole point
+    of a graph read identically, and the one profile refinement that did
+    arrive was `supply.item`, because `item` happens to be a leaf.
+    """
+    if path in described:
+        return described[path]
+    parts = path.split(".")
+    for cut in range(len(parts) - 1, 0, -1):
+        prefix = ".".join(parts[:cut])
+        if prefix in described:
+            return described[prefix]
+        if parts[cut - 1] in described:
+            return described[parts[cut - 1]]
+    return described.get(parts[-1])
+
+
 def _gloss(text: str | None) -> str:
     """What a property is, from whatever the corpus holds, within the budget."""
     if not text:
@@ -507,16 +537,9 @@ def build_property_messages(
     reads = readings or {}
 
     def _line(name: str, under: Mapping[str, str]) -> str:
-        # By the property, not by the path it was reached along. The text is
-        # keyed by property name and the offer is a dotted path, so every
-        # path inside an object arrived bare: `supply.item (points at e2,
-        # e3)` and `supply.requiredQuantity.value (number)` beside `text: The
-        # textual content of this CreativeWork. (string)`. Of 526 paths
-        # offered for one entity, 445 said nothing about themselves, and the
-        # step chose from the 81 that did.
         # The catalogue states every property; whether the offer restates it
         # is a question with an answer, so it is a switch and not a choice.
-        gloss = "" if _bare() else _gloss(described.get(name) or described.get(name.rsplit(".", 1)[-1]))
+        gloss = "" if _bare() else _gloss(_described_as(name, described))
         text = f"  {name}: {gloss}" if gloss else f"  {name}"
         return f"{text} ({under[name]})" if name in under else text
 

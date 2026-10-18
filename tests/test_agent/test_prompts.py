@@ -165,3 +165,47 @@ class TestThePropertyStepIsShownWhatTheNamesMean:
     def test_without_descriptions_the_names_stay_on_one_line(self):
         """The compact form is what every corpus without a vocabulary gets."""
         assert "e1: about, name" in self._listing()
+
+
+class TestAPathIsReadAlongItsWholeLength:
+    """A reading is keyed by property and the offer is a dotted path.
+
+    The sentence that tells `weight.value` from `supply.requiredQuantity.value`
+    is written against the object, not against its leaves, so a lookup that
+    tries the leaf first prints the vocabulary's "The numeric value of the
+    quantity" against both and the refinement never reaches the model.
+    """
+
+    TEXT = {
+        "value": "The numeric value of the quantity.",
+        "weight": "What the thing itself weighs, not how much of it something else uses.",
+        "supply.requiredQuantity": "How much of this supply's item is needed.",
+        "requiredQuantity": "How much of the item is needed.",
+        "supply.item.name": "The word the document calls the consumed thing by.",
+    }
+
+    def _read(self, path):
+        from oold.agent.prompts import _described_as
+
+        return _described_as(path, self.TEXT)
+
+    def test_the_whole_path_wins_where_it_is_stated(self):
+        assert self._read("supply.item.name") == self.TEXT["supply.item.name"]
+
+    def test_the_object_a_leaf_sits_in_beats_the_leaf(self):
+        assert self._read("weight.value") == self.TEXT["weight"]
+
+    def test_the_innermost_object_wins_over_the_outer_one(self):
+        assert self._read("supply.requiredQuantity.value") == self.TEXT["supply.requiredQuantity"]
+
+    def test_an_object_stated_by_name_is_found_where_the_path_is_not(self):
+        assert self._read("tool.requiredQuantity.value") == self.TEXT["requiredQuantity"]
+
+    def test_the_leaf_answers_when_nothing_holds_it(self):
+        assert self._read("value") == self.TEXT["value"]
+
+    def test_a_path_nothing_describes_reads_as_nothing(self):
+        assert self._read("award.name") is None
+
+    def test_two_paths_that_mean_different_things_no_longer_read_the_same(self):
+        assert self._read("weight.value") != self._read("supply.requiredQuantity.value")

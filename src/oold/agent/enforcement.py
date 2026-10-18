@@ -101,7 +101,18 @@ class OutputForm(str, Enum):
     JSON = "json"
 
 
-_PROPERTY_LINE = re.compile(r"^ {2}([A-Za-z_][A-Za-z0-9_]*) \(")
+_HEADERS = frozenset({"extends", "reached by"})
+"""Lines at the property indent that say what the class is, not what it has."""
+
+_PROPERTY_LINE = re.compile(r"^ {2}([A-Za-z_][A-Za-z0-9_]*)(?: \(|: )")
+"""A property line in a rendered entry, glossed or bare.
+
+Written for the bare form alone, a line carrying its description went
+unmatched, and an unmatched line at this indent ends the block being dropped,
+so the property was kept. The entry then advertised properties the call's
+grammar no longer had, which is the disagreement this narrowing exists to
+prevent.
+"""
 
 
 def _entry_limited_to(entry: str, keep: set[str]) -> str:
@@ -116,9 +127,9 @@ def _entry_limited_to(entry: str, keep: set[str]) -> str:
     dropping = False
     for line in entry.splitlines():
         found = _PROPERTY_LINE.match(line)
-        if found is not None:
+        if found is not None and found.group(1) not in _HEADERS:
             dropping = found.group(1) not in keep
-        elif not line.startswith("   "):
+        elif not line.startswith("   ") and (found is None or found.group(1) in _HEADERS):
             dropping = False
         if not dropping:
             lines.append(line)

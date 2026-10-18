@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -43,7 +44,20 @@ __all__ = ["Edge", "ExtractionAgent", "ExtractionResult", "PlannedEntity", "pars
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.MULTILINE)
 
-_Group = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]
+_Group = tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, tuple[str, ...]], ...],
+    tuple[tuple[str, tuple[str, ...]], ...],
+]
+"""What makes two entities answerable by one call.
+
+The shortlist, what the call fills, what an absorbed entity brings, what was
+chosen inside an embedded object, and which class each property was chosen
+for. The last is there because a call sends one grammar: two entities that
+chose the same properties for different classes need different branches.
+"""
 """What makes one extract call: a shortlist, the properties the step chose,
 the ones an absorbed entity brings, and what it chose inside each embedded
 object. Entities sharing a call share the schema it is sent, so two that
@@ -238,6 +252,14 @@ class ExtractionAgent:
         a caller that supplies nothing gets that behaviour by default. See
         :meth:`_ask_for`."""
         self.asked: list[dict[str, str]] = []
+        self.fillable_answer: dict[str, dict[str, list[Any]]] = {}
+        """What the property step answered, per entity and per class.
+
+        The working behind :attr:`ExtractionResult.properties_chosen`, which
+        reports the union. Declared here because a caller reads it after a
+        run and an attribute that only exists once a step has run is one a
+        caller has to guess at."""
+        self._chosen_per_class: dict[str, dict[str, tuple[str, ...]]] = {}
         self.properties_invented: dict[str, tuple[str, ...]] = {}
         """Every escalation, in order, whether or not it was answered."""
         self.supplied: dict[str, dict[str, Any]] = {}
@@ -758,25 +780,34 @@ class ExtractionAgent:
             )
 
         available = self._available_properties(request, placed)
-        embedded = self._inside_properties(request, placed, available)
-        answered = self._choose_properties(
-            request,
-            log,
-            placed,
-            {**available, **{_inside_key(key, slot): names for (key, slot), names in embedded.items()}},
+        answered = _with_implied_links(
+            self._choose_properties(request, log, placed, available), available, request, placed
         )
-        chosen = {key: names for key, names in answered.items() if key in available}
-        # The step's answer about an embedded object, resolved back to the
-        # entity holding it and the slot it stands in. The key it was asked
-        # under does not survive this line.
+        # A leaf path says what the document states and which slots hold it,
+        # so the two are read off one answer: the slot a path starts at is
+        # chosen, and what the object in it carries is the rest of the path.
+        # The step answered per class; what the call fills is the union, and
+        # which class may carry which is kept beside it. A branch asked for a
+        # property its class does not have is the defect this split is for,
+        # and the grouping is about what one call fills together.
+        # Part of the group key below, so a group is entities that chose the
+        # same properties for the same classes.
+        self._chosen_per_class = {
+            key: {
+                cls: tuple(dict.fromkeys(path.split(".", 1)[0] for path in paths)) for cls, paths in per_class.items()
+            }
+            for key, per_class in answered.items()
+        }
+        chosen: dict[str, tuple[str, ...]] = {}
         within: dict[str, dict[str, tuple[str, ...]]] = {}
-        for key, slot in embedded:
-            picked = answered.get(_inside_key(key, slot), ())
-            if picked:
-                within.setdefault(key, {})[slot] = picked
-        # A name invented for an embedded object is filed under the entity
-        # holding it, so the record this reports stays keyed by the plan.
-        self.properties_invented = _by_holder(self.properties_invented, available)
+        for key, per_class in answered.items():
+            paths = tuple(dict.fromkeys(name for names in per_class.values() for name in names))
+            chosen[key] = tuple(dict.fromkeys(path.split(".", 1)[0] for path in paths))
+            for path in paths:
+                slot, _, rest = path.partition(".")
+                if rest:
+                    held = within.setdefault(key, {}).setdefault(slot, ())
+                    within[key][slot] = (*held, rest)
         filling, named = self._filling(placed, available, chosen)
         absorbed = _absorbed_by(request.schema, placed, chosen, request.ranges, request.parents)
         inside = _inside(absorbed, filling)
@@ -798,6 +829,14 @@ class ExtractionAgent:
                 filling.get(entity.key, ()),
                 inside.get(entity.key, ()),
                 tuple(sorted(within.get(entity.key, {}).items())),
+                # Which class the step chose each property for, not only
+                # which were chosen. Left out, two entities with the same
+                # shortlist and the same union shared one pair of branches
+                # built from whichever was first: an entity that said "as a
+                # Book the document states its name" was sent a grammar
+                # requiring `name` on the Person arm, which is the steering
+                # the per-class answer exists to remove.
+                tuple(sorted((self._chosen_per_class.get(entity.key) or {}).items())),
             )
             groups.setdefault(key, []).append(entity.key)
 
@@ -808,7 +847,7 @@ class ExtractionAgent:
         unpinned: list[str] = []
         last: ExtractionResult | None = None
         holding = _holding_objects(request)
-        for (classes, kept, held, chose), keys in groups.items():
+        for (classes, kept, held, chose, _per_class), keys in groups.items():
             wanted = self._ask_for(keys, frozenset(required).difference(kept))
             keep = set(kept) | set(held) | required.intersection(wanted)
             narrowing = _within(chose, held, holding)
@@ -846,7 +885,16 @@ class ExtractionAgent:
         last.calls = log
         last.selected = selected
         last.mentions = dict(self._mentions)
-        last.properties_chosen = chosen
+        # Flat, whichever step produced it. What the step chose is a fair
+        # question of a run however many classes it answered for, and the
+        # per-class working is kept on `fillable_answer` for a caller that
+        # wants it.
+        last.properties_chosen = {
+            key: tuple(dict.fromkeys(name for names in value.values() for name in names))
+            if isinstance(value, dict)
+            else value
+            for key, value in chosen.items()
+        }
         last.properties_invented = dict(self.properties_invented)
         last.named = named
         last.absorbed = absorbed
@@ -858,7 +906,7 @@ class ExtractionAgent:
     def _filling(
         self,
         placed: tuple[PlannedEntity, ...],
-        available: dict[str, tuple[str, ...]],
+        available: dict[str, dict[str, tuple[str, ...]]],
         chosen: dict[str, tuple[str, ...]],
     ) -> tuple[dict[str, tuple[str, ...]], list[str]]:
         """The properties each extract call asks for, and who kept a name.
@@ -887,7 +935,14 @@ class ExtractionAgent:
         filling: dict[str, tuple[str, ...]] = {}
         named: list[str] = []
         for entity in placed:
-            offered = available.get(entity.key, ())
+            # The slots the offered paths start at. What a call fills is a
+            # slot of the entity, where what the step was asked is a leaf
+            # inside one, so the two are not the same list of names.
+            offered = tuple(
+                dict.fromkeys(
+                    path.split(".", 1)[0] for names in (available.get(entity.key) or {}).values() for path in names
+                )
+            )
             keep = set(chosen.get(entity.key, ()))
             if self._mentions.get(entity.key) and _NAME_KEY in offered and _NAME_KEY not in keep:
                 keep.add(_NAME_KEY)
@@ -899,13 +954,16 @@ class ExtractionAgent:
         self,
         request: ExtractionRequest,
         plan: tuple[PlannedEntity, ...],
-    ) -> dict[str, tuple[str, ...]]:
-        """What each planned entity may carry, before the document is read.
+    ) -> dict[str, dict[str, tuple[str, ...]]]:
+        """What each planned entity may carry, per class it could be.
 
-        The union over the entity's shortlist, for the reason
-        :func:`_compatible_ids` takes the union: the extract step has not
-        committed to one class yet, and offering only the first class's
-        properties would rule out a value the second call may well state.
+        Per class and not pooled over the shortlist. Pooled, a property one
+        candidate declares was offered to an entity the step then answered as
+        the other, and choosing it carried no commitment to the class that
+        has it: a material offered `size` alongside a substance's properties
+        was typed a product by the only branch that could hold what had been
+        asked for. Measured over 150 entities, the pipeline's class was right
+        less often than taking the first candidate unread.
 
         Intersected with the answer shape and in its order, so the step can
         only name a slot the extract call actually has. A corpus that declares
@@ -916,51 +974,22 @@ class ExtractionAgent:
         if not offered:
             return {}
         lineage = {name: tuple(values) for name, values in (request.parents or {}).items()}
-        available: dict[str, tuple[str, ...]] = {}
+        available: dict[str, dict[str, tuple[str, ...]]] = {}
         for entity in plan:
-            admitted = _admitted_properties(entity.classes, request.branches, lineage)
-            names = tuple(name for name in offered if not admitted or name in admitted)
-            if names:
-                available[entity.key] = names
+            held: dict[str, tuple[str, ...]] = {}
+            for cls in entity.classes:
+                admitted = _admitted_properties((cls,), request.branches, lineage)
+                slots = _declared_slots(request.schema, request.branches, (cls,), lineage)
+                names: list[str] = []
+                for name in offered:
+                    if admitted and name not in admitted:
+                        continue
+                    names.extend(_paths_within(slots.get(name), name) or (name,))
+                if names:
+                    held[cls] = tuple(dict.fromkeys(names))
+            if held:
+                available[entity.key] = held
         return available
-
-    def _inside_properties(
-        self,
-        request: ExtractionRequest,
-        plan: tuple[PlannedEntity, ...],
-        available: dict[str, tuple[str, ...]],
-    ) -> dict[tuple[str, str], tuple[str, ...]]:
-        """What the object standing in an embedded slot may carry.
-
-        The property step runs over planned entities, and an object written
-        inside one is not planned, so nothing ever chose its slots and the
-        extract call asked for every slot the class it holds declares. A
-        recipe's yield arrived as a quantity carrying a maximum, a minimum, a
-        unit code and a unit text that no step had named, repeated in every
-        class definition able to hold one.
-
-        So the object is asked about as if it were an entity, which is the
-        device and not a change of status: the key is made here, lasts for
-        this one step, is never offered to the step that chooses classes, and
-        nothing answers under it in the extract call, where the object stays
-        written inside the entity holding it.
-
-        Keyed by the entity and the slot together. Two entities may hold the
-        same class in the same slot and still state different things about it,
-        and one entity may hold a different class in each of two slots.
-        """
-        lineage = {name: tuple(values) for name, values in (request.parents or {}).items()}
-        found: dict[tuple[str, str], tuple[str, ...]] = {}
-        for entity in plan:
-            offered = available.get(entity.key)
-            if not offered:
-                continue
-            slots = _declared_slots(request.schema, request.branches, entity.classes, lineage)
-            for name in offered:
-                inner = _inner_properties(slots.get(name))
-                if inner:
-                    found[(entity.key, name)] = inner
-        return found
 
     def _ask_for(self, keys: list[str], missing: frozenset[str]) -> set[str]:
         """Resolve a required property the document does not fill.
@@ -1036,26 +1065,32 @@ class ExtractionAgent:
         if not available:
             return {}
         planned = {entity.key for entity in plan}
-        grouped: dict[tuple[str, ...], dict[str, tuple[str, ...]]] = {}
-        for key, names in available.items():
+        # Grouped on the whole per-class offer, so two entities share a call
+        # only where every class they could be offers the same thing.
+        grouped: dict[tuple[tuple[str, tuple[str, ...]], ...], dict[str, dict[str, tuple[str, ...]]]] = {}
+        for key, per_class in available.items():
             if key in planned:
-                grouped.setdefault(tuple(names), {})[key] = names
-        batches = [part for names, subset in grouped.items() for part in _batched(subset, self._per_call(names))]
+                grouped.setdefault(tuple((cls, tuple(names)) for cls, names in per_class.items()), {})[key] = per_class
+        batches = [
+            part
+            for shape, subset in grouped.items()
+            for part in _batched(subset, self._per_call(tuple(name for _, names in shape for name in names)))
+        ]
         batches += _packed(
-            {key: names for key, names in available.items() if key not in planned},
+            {key: per_class for key, per_class in available.items() if key not in planned},
             self.profile.max_enumerated_slots,
         )
         if len(batches) == 1:
             return self._ask_fillable(request, log, plan, available)
-        chosen: dict[str, tuple[str, ...]] = {}
-        answered: dict[str, list[Any]] = {}
+        chosen: dict[str, dict[str, tuple[str, ...]]] = {}
+        answered: dict[str, dict[str, list[Any]]] = {}
         with ThreadPoolExecutor(max_workers=min(len(batches), 8)) as pool:
             running = [pool.submit(self._ask_fillable, request, log, plan, subset) for subset in batches]
             for finished in running:
                 chosen.update(finished.result())
                 answered.update(self.fillable_answer or {})
         self.fillable_answer = answered
-        return {key: chosen.get(key, ()) for key in available}
+        return {key: chosen.get(key, {}) for key in available}
 
     def _per_call(self, names: tuple[str, ...]) -> int:
         """How many entities offering these names fit in one request.
@@ -1067,7 +1102,12 @@ class ExtractionAgent:
         """
         budget = self.profile.max_enumerated_slots
         if budget is None or not names:
-            return len(names) or 1
+            # No budget is no reason to split. Returning the name count put a
+            # count of properties where a count of entities goes, so twenty
+            # entities offering four properties each went four to a call and
+            # cost five round trips carrying the same catalogue to collect
+            # twenty answers of one word.
+            return sys.maxsize
         return max(1, budget // len(names))
 
     def _ask_fillable(
@@ -1075,8 +1115,8 @@ class ExtractionAgent:
         request: ExtractionRequest,
         log: CallLog,
         plan: tuple[PlannedEntity, ...],
-        available: dict[str, tuple[str, ...]],
-    ) -> dict[str, tuple[str, ...]]:
+        available: dict[str, dict[str, tuple[str, ...]]],
+    ) -> dict[str, dict[str, tuple[str, ...]]]:
         """One fillable call, over the entities sharing a property set."""
         schema = property_schema(available, evidence=request.property_evidence, flags=self.property_flags)
         # Definitions prepared on their own, wrapper assembled after, for the
@@ -1095,17 +1135,23 @@ class ExtractionAgent:
             holder, mark, slot = key.partition(_INSIDE_MARK)
             if key not in named and mark and holder in named:
                 named[key] = f"the object written into {slot} of {named[holder]}"
-        # The classes the plan settled on and no others. The step is choosing
-        # between one class's properties, so the rest of the catalogue
-        # describes classes nothing on the plan can be.
-        placed = tuple(dict.fromkeys(name for entity in plan for name in entity.classes))
+        # The classes this call's own entities were placed in and no others.
+        # The step is choosing between one class's properties, so the rest of
+        # the catalogue describes classes nothing it is being asked about can
+        # be. Scoped to the plan rather than to the call, every batch carried
+        # every class on the plan: one call paid twelve thousand characters of
+        # catalogue to print seventy-nine characters of offers for twenty-four
+        # entities that are all Thing, and the block was byte-identical across
+        # the lot. The plan stays whole for the readings, where the targets a
+        # link admits are the plan's and not this call's.
+        asked = tuple(entity for entity in plan if entity.key in available) or plan
+        placed = tuple(dict.fromkeys(name for entity in asked for name in entity.classes))
         narrowed = self.enforcement.with_catalogue(placed or None) if placed else self.enforcement
         messages = build_property_messages(
             request,
             available,
             named,
-            _reachable_by(plan, request),
-            _held_by(request),
+            _readings(request, plan, available),
             enforcement=narrowed,
             flags=self.property_flags,
         )
@@ -1120,13 +1166,18 @@ class ExtractionAgent:
         # Kept so a caller can read what the step thought it was reading. The
         # answer is the names; this is the working behind them.
         self.fillable_answer = answered
-        for key, names in available.items():
-            loose = _named_in(answered.get(key) or ()) - set(names)
+        for key, per_class in available.items():
+            held = answered.get(key) or {}
+            offered = {name for names in per_class.values() for name in names}
+            loose = {name for stated in held.values() for name in _named_in(stated)} - offered
             if loose:
                 self.properties_invented[key] = tuple(sorted(loose))
         return {
-            key: tuple(name for name in names if name in _named_in(answered.get(key) or ()))
-            for key, names in available.items()
+            key: {
+                cls: tuple(name for name in names if name in _named_in((answered.get(key) or {}).get(cls) or ()))
+                for cls, names in per_class.items()
+            }
+            for key, per_class in available.items()
         }
 
     def _keyed_extract(
@@ -1163,13 +1214,14 @@ class ExtractionAgent:
         seconds.
         """
         required = _required_properties(request.schema)
+        lineage = {name: tuple(values) for name, values in (request.parents or {}).items()}
         asked: dict[str, tuple[str, ...]] = {}
         defs: dict[str, dict[str, Any]] = {}
         properties: dict[str, Any] = {}
         placed: list[str] = []
         shown: set[str] = set()
         holding = _holding_objects(request)
-        for (classes, kept, held, chose), keys in groups.items():
+        for (classes, kept, held, chose, _per_class), keys in groups.items():
             # The properties the schema requires and the step did not choose,
             # which a caller may be able to supply where the document cannot.
             wanted = self._ask_for(keys, frozenset(required).difference(kept))
@@ -1192,22 +1244,61 @@ class ExtractionAgent:
             # provider in any case, so carrying it costs the grammar and buys
             # a discrimination the answer could not express.
             offered = classes if self.profile.supports_any_of else classes[:1]
+            carried: list[str] = []
             for name in offered:
+                # What this class declares, and not what the union was asked
+                # for. Merged, a property chosen against one candidate landed
+                # on every candidate: a material was offered `Substance` or
+                # `Product`, `size` was chosen, and the grammar then required
+                # `size` on `Substance`, which declares no such thing. The
+                # same prompt printed the class with no properties above and
+                # a schema demanding one below, and the model read the schema.
+                admitted = _admitted_properties((name,), request.branches, lineage)
+                # What the step chose for this class, where it answered per
+                # class. A property chosen against one candidate is not asked
+                # of the other: that is what made a material answer as a
+                # product, because the only branch carrying what the prose
+                # demanded was the one that declares it.
+                per_class = self._chosen_per_class.get(keys[0]) or {}
+                # A name the step chose for this class, or one the pipeline
+                # added for every class: a mention kept as `name` and a
+                # property the schema requires belong on each arm, where a
+                # property chosen against one candidate belongs only on it.
+                added = set(kept) - {held for names in per_class.values() for held in names}
+                mine = [k for k in kept if k in set(per_class.get(name, ())) | added] if per_class else None
+                held = {**(base.get("properties") or {}), **(branches.get(name) or {})}
                 slots = {
                     key: value
-                    for key, value in {**(base.get("properties") or {}), **(branches.get(name) or {})}.items()
+                    for key, value in held.items()
                     if key not in _ID_KEYS
+                    and key not in _CLASS_KEYS
+                    # The schema's own demands survive the class filter: a
+                    # property the answer shape requires is asked of every
+                    # arm, whatever the catalogue says the class declares.
+                    and (not admitted or key in admitted or key in required)
                 }
-                slots = {key: value for key, value in slots.items() if key not in _CLASS_KEYS}
                 identifier = f"{name}__{len(defs)}" if name in defs else name
                 defs[identifier] = {
                     "type": "object",
                     "additionalProperties": False,
                     "properties": {_CLASS_KEYS[0]: {"type": "string", "const": name}, **slots},
-                    "required": list(dict.fromkeys([_CLASS_KEYS[0], *(k for k in kept if k in slots)])),
+                    "required": list(
+                        dict.fromkeys([
+                            _CLASS_KEYS[0],
+                            *(k for k in (mine if mine is not None else kept) if k in slots),
+                        ])
+                    ),
                 }
                 arms.append({"$ref": f"#/$defs/{identifier}"})
-            wrote = tuple(name for name in defs[identifier]["required"] if name not in _CLASS_KEYS)
+                carried += [key for key in defs[identifier]["required"] if key not in _CLASS_KEYS]
+            # Across the arms and not off the last one. Once each class was
+            # bound to what it declares, the arms stopped carrying the same
+            # properties, and the words quoted whichever was built last: the
+            # prose asked for `name` while the other branch required six,
+            # and the one way to obey both was to answer as the narrower
+            # class. A package was reported as a material and what it held
+            # was lost with the branch.
+            wrote = tuple(dict.fromkeys(carried))
             for key in keys:
                 properties[key] = arms[0] if len(arms) == 1 else {"anyOf": list(arms)}
                 asked[key] = wrote
@@ -1241,7 +1332,15 @@ class ExtractionAgent:
         # After the preparation and not before it, because `prepare` inlines
         # every `$ref` for a provider that cannot express `allOf` and would
         # put back what this just took out.
-        schema["$defs"] = _hoisted(schema["$defs"])
+        # Hoisting is off. Sharing a repeated body took a third off the
+        # largest call, and a body shared across definitions is narrowed for
+        # whichever group reached it first, so another group sees a shape it
+        # did not choose. OpenAI refuses the result as invalid without saying
+        # where, and it could not be reproduced from the parts: a reference
+        # under an array, a reference reached through another reference and
+        # the body on its own all compile. Measure it again behind
+        # per-group bodies rather than per-schema ones.
+        # schema["$defs"] = _hoisted(schema["$defs"])
         # Sized the way the property step is, and for the same budget: the
         # compiler charges for keys times the slots each one reaches, and a
         # link slot pinned to nineteen ids is nineteen of them. Nineteen keys
@@ -1981,9 +2080,9 @@ def _shape_properties(schema: Any) -> tuple[str, ...]:
     The objects written inside a shape are read too, because a schema may
     declare a class's slots only there: an address written inside a person is
     the one place ``streetAddress`` appears, and a planned address the step
-    could not be asked about is one the fill step has nothing to ask for. What
-    those names mean inside the object is a separate question, asked under the
-    slot that holds it: see :meth:`ExtractionAgent._inside_properties`.
+    could not be asked about is one the fill step has nothing to ask for. A name
+    inside an object is offered as a dotted path, so what it means is settled
+    by where it sits rather than asked separately.
     """
     names: list[str] = []
     for shape in _entity_shapes(schema):
@@ -2005,6 +2104,31 @@ def _inner_properties(slot: Any) -> tuple[str, ...]:
             if name not in _CLASS_KEYS and name not in _ID_KEYS and name not in names:
                 names.append(name)
     return tuple(names)
+
+
+def _paths_within(slot: Any, under: str = "") -> tuple[str, ...]:
+    """Every leaf this slot reaches, written as a dotted path.
+
+    A slot holding an object is not a thing a document states; what it holds
+    is. Offering the holder leaves the step choosing a container and a second
+    round asking what went in it, and that round asked about every object the
+    class could hold rather than the ones anything chose. A leaf path says
+    both at once: choosing `supply.item` says the document names the thing
+    supplied, and that a supply is therefore stated.
+    """
+    inner = _inner_properties(slot)
+    if not inner:
+        return (under,) if under else ()
+    found: list[str] = []
+    for shape in _entity_shapes(slot, descend=False):
+        for name, body in (shape.get("properties") or {}).items():
+            if name in _CLASS_KEYS or name in _ID_KEYS:
+                continue
+            path = f"{under}.{name}" if under else name
+            for leaf in _paths_within(body, path) or (path,):
+                if leaf not in found:
+                    found.append(leaf)
+    return tuple(found)
 
 
 def _lineage_first(classes: tuple[str, ...], lineage: dict[str, tuple[str, ...]]) -> list[str]:
@@ -2153,16 +2277,52 @@ def _narrow_embedded(slot: Any, keep: set[str]) -> None:
 
     The class slot survives whatever is kept, because it is what the embedded
     object's class is graded against and no step was ever asked about it.
+
+    ``keep`` holds what to keep under this slot, as paths: `item` and
+    `requiredQuantity.value`. One flat set matched against every depth kept
+    nothing at either: the slot is named `requiredQuantity` and the set holds
+    `requiredQuantity.value`, so the quantity was dropped from the shape
+    although the step had asked for it, and a recipe told to record how much
+    of an ingredient it needs was sent a supply with nowhere to put it. Each
+    level is matched against the segment belonging to it and re-based for the
+    one below.
     """
-    for shape in _entity_shapes(slot):
+    here = {path.split(".", 1)[0] for path in keep}
+    below: dict[str, set[str]] = {}
+    for path in keep:
+        head, _, rest = path.partition(".")
+        if rest:
+            below.setdefault(head, set()).add(rest)
+    for shape in _objects_at(slot):
         properties = shape.get("properties") or {}
         shape["properties"] = {
-            name: definition
+            name: (_narrowed_slot(definition, below[name]) if name in below else definition)
             for name, definition in properties.items()
-            if name in keep or name in _CLASS_KEYS or name in _ID_KEYS
+            if name in here or name in _CLASS_KEYS or name in _ID_KEYS
         }
-        already = shape.get("required") or []
-        shape["required"] = list(dict.fromkeys([*already, *(name for name in shape["properties"] if name in keep)]))
+
+
+def _objects_at(slot: Any) -> list[dict[str, Any]]:
+    """Every object this slot writes, through arrays and unions, one level.
+
+    Not :func:`_entity_shapes`, which reads an object as an entity and so
+    passes over one with no class slot: a `QuantitativeValue` written inside
+    a supply carries a value and a unit and nothing that names a class, and
+    narrowing has to reach it all the same.
+    """
+    if isinstance(slot, list):
+        return [found for item in slot for found in _objects_at(item)]
+    if not isinstance(slot, dict):
+        return []
+    if isinstance(slot.get("properties"), dict):
+        return [slot]
+    return [found for key in ("items", "anyOf", "oneOf") if key in slot for found in _objects_at(slot[key])]
+    # Nothing kept here is made required. Whether a document states a
+    # property of an object is a claim about one of them, and the objects
+    # do not exist until the answer does: a page giving a quantity for one
+    # ingredient and not the next would have to invent the second. Both
+    # subsets leave a per-object way out, null where every property is
+    # made required and absence where they are not.
 
 
 def _narrowed_slot(definition: Any, keep: set[str]) -> Any:
@@ -2207,8 +2367,22 @@ def _trim_branches(
     }
 
 
-def _fillable_of(payload: Any, available: dict[str, tuple[str, ...]]) -> dict[str, list[Any]]:
+def _per_class(value: Any, offered: dict[str, tuple[str, ...]]) -> dict[str, list[Any]]:
+    """One entity's answer, read as a list per class it could be."""
+    if isinstance(value, dict) and any(cls in value for cls in offered):
+        return {cls: _stated_properties(value.get(cls)) for cls in offered}
+    stated = _stated_properties(value)
+    return dict.fromkeys(offered, stated)
+
+
+def _fillable_of(payload: Any, available: dict[str, dict[str, tuple[str, ...]]]) -> dict[str, dict[str, list[Any]]]:
     """The property lists in an answer, whatever the model called the wrapper.
+
+    One list per class the entity could be. An answer that gives a bare list
+    under the entity, which is what a model asked the old way returns, is read
+    as that list for every class it was offered: the step said what the
+    document fills and did not say which class it meant, and reading it as
+    nothing would lose an answer that is merely in the previous shape.
 
     The declared wrapper first, then a lone key holding an object, then the
     answer itself. The same allowance :func:`_entities_of` makes, and for the
@@ -2228,7 +2402,7 @@ def _fillable_of(payload: Any, available: dict[str, tuple[str, ...]]) -> dict[st
     candidates.append(payload)
     for candidate in candidates:
         found = {
-            key: _stated_properties(value)
+            key: _per_class(value, available[key])
             for key, value in candidate.items()
             if key in available and isinstance(value, (list, dict))
         }
@@ -2551,25 +2725,129 @@ def _descends(name: str, admitted: set[str], lineage: dict[str, tuple[str, ...]]
     return False
 
 
-def _held_by(request: ExtractionRequest) -> dict[str, tuple[str, ...]]:
-    """Per property that takes an object, what that object carries.
+def _with_implied_links(
+    answered: dict[str, dict[str, tuple[str, ...]]],
+    available: dict[str, dict[str, tuple[str, ...]]],
+    request: ExtractionRequest,
+    plan: tuple[PlannedEntity, ...],
+) -> dict[str, dict[str, tuple[str, ...]]]:
+    """An object's links come with anything chosen inside it.
 
-    The step is choosing between names, and a name alone does not say that
-    `supply` holds the thing needed and how much of it while
-    `recipeIngredient` holds a list. A property taking a reference already
-    says what it could reach; this is the same courtesy for one taking an
-    object.
+    A reified relation says nothing without the end it is about. Asked which
+    properties a recipe states, the step chose `supply.requiredQuantity.value`
+    and `supply.requiredQuantity.unitText` and not `supply.item`: how much,
+    with no word for what. The fill schema was then narrowed to exactly that,
+    so the slot that could have carried the pairing was not in the grammar,
+    and the step that had the pairing wrote it into whichever string slot was
+    left, moving to the next one each time one was taken away. 72 of 120
+    supplies over thirty documents, with 68 keys found in a name or a url.
+
+    So it is settled here rather than asked. Every prefix of a chosen path
+    names an object it was chosen inside, and a link that object declares is
+    added, provided the plan holds something its range admits: a link that
+    reaches nothing on this page is not what the amount is about either.
     """
-    found: dict[str, tuple[str, ...]] = {}
-    for shape in _entity_shapes(request.schema):
-        for name, slot in (shape.get("properties") or {}).items():
-            inner = slot.get("items", slot) if isinstance(slot, dict) else {}
-            if not isinstance(inner, dict) or not isinstance(inner.get("properties"), dict):
-                continue
-            carried = [key for key in inner["properties"] if key not in (*_CLASS_KEYS, *_ID_KEYS)]
-            if carried:
-                found.setdefault(name, tuple(carried))
+    reach = _reachable_by(plan, request)
+    found: dict[str, dict[str, tuple[str, ...]]] = {}
+    for key, per_class in answered.items():
+        held_classes: dict[str, tuple[str, ...]] = {}
+        for cls, paths in per_class.items():
+            held = list(paths)
+            offered = (available.get(key) or {}).get(cls, ())
+            for under in {prefix for path in paths for prefix in _prefixes(path)}:
+                for other in offered:
+                    if not other.startswith(f"{under}.") or "." in other[len(under) + 1 :]:
+                        continue
+                    if reach.get(other.rsplit(".", 1)[-1]) and other not in held:
+                        held.append(other)
+            held_classes[cls] = tuple(held)
+        found[key] = held_classes
     return found
+
+
+def _prefixes(path: str) -> tuple[str, ...]:
+    """Every object a dotted path was chosen inside, outermost first."""
+    parts = path.split(".")[:-1]
+    return tuple(".".join(parts[: n + 1]) for n in range(len(parts)))
+
+
+def _readings(
+    request: ExtractionRequest,
+    plan: tuple[PlannedEntity, ...],
+    available: dict[str, dict[str, tuple[str, ...]]],
+) -> dict[str, dict[str, str]]:
+    """Per planned entity, how each path it is offered reads.
+
+    Every path gets one. A path was given the entities it could reach only
+    where the map happened to be keyed by its name, so `material` advertised
+    twenty-one ingredients and `supply.item`, which reaches the same twenty
+    one, advertised nothing. Inside is not a lesser place for a property to
+    be, and neither is further along a path.
+
+    Per entity, because the same name is not the same declaration for two of
+    them. A recipe's `recipeInstructions` holds a list with an order and an
+    element, and elsewhere in the same schema the name takes a string; read
+    from one table built over the whole plan, whichever entity was walked
+    last decided how it read for all of them, and the list was described as
+    a string to the entity that had the list.
+    """
+    reach = _reachable_by(plan, request)
+    lineage = {name: tuple(values) for name, values in (request.parents or {}).items()}
+    found: dict[str, dict[str, str]] = {}
+    for entity in plan:
+        paths = tuple(dict.fromkeys(name for names in (available.get(entity.key) or {}).values() for name in names))
+        if not paths:
+            continue
+        slots = _declared_slots(request.schema, request.branches, entity.classes, lineage)
+        found[entity.key] = {path: _reads_as(_slot_at(slots, path), path.rsplit(".", 1)[-1], reach) for path in paths}
+    return found
+
+
+def _slot_at(slots: dict[str, Any], path: str) -> Any:
+    """The declaration a dotted path arrives at, or None.
+
+    Walked the way :func:`_paths_within` builds the path, through every branch
+    of a union rather than through one object. An object a slot takes may be
+    declared as a choice between classes, and reading only the first arm's
+    properties made the walk end early: 326 of 6,292 offered paths arrived
+    with no declaration and so were described as taking a `value`, among them
+    `recipeInstructions.itemListOrder`, which declares an enum of three.
+    """
+    here: Any = slots.get(path.split(".", 1)[0])
+    for step in path.split(".")[1:]:
+        found = None
+        for shape in _entity_shapes(here, descend=False):
+            found = (shape.get("properties") or {}).get(step)
+            if found is not None:
+                break
+        if found is None:
+            return None
+        here = found
+    return here
+
+
+def _object_within(slot: Any) -> dict[str, Any] | None:
+    """The object a slot holds, through an array wrapper, or None."""
+    if not isinstance(slot, dict):
+        return None
+    inner = slot.get("items", slot)
+    return inner if isinstance(inner, dict) and isinstance(inner.get("properties"), dict) else None
+
+
+def _reads_as(body: Any, name: str, reach: dict[str, tuple[str, ...]]) -> str:
+    """How one property of an embedded object should be read."""
+    held = _object_within(body)
+    if held is not None:
+        carried = [key for key in held["properties"] if key not in (*_CLASS_KEYS, *_ID_KEYS)]
+        return f"holds an object with {', '.join(carried)}" if carried else "holds an object"
+    if name in reach:
+        targets = ", ".join(reach[name])
+        return f"points at {targets}" if targets else "points at nothing in this plan"
+    inner = body.get("items", body) if isinstance(body, dict) else {}
+    kind = inner.get("type") if isinstance(inner, dict) else None
+    if isinstance(kind, list):
+        kind = next((one for one in kind if one != "null"), None)
+    return str(kind or "value")
 
 
 def _reachable_by(plan: tuple[PlannedEntity, ...], request: ExtractionRequest) -> dict[str, tuple[str, ...]]:

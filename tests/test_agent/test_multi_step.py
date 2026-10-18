@@ -11,6 +11,7 @@ inherits that risk and doubles it. What it does not inherit is the plan call
 that answers with the schema instead of a plan, which is asked again here.
 """
 
+import copy
 import json
 import threading
 from dataclasses import replace
@@ -282,18 +283,30 @@ def targets_of(slot):
     return [value for value in slot["enum"] if value is not None]
 
 
-def items_for(response_format, key="e1"):
-    """The answer shape one entity was offered, through its shared definition."""
-    slot = response_format["properties"]["fillable"]["properties"][key]
-    if "$ref" in slot:
-        slot = response_format["$defs"][slot["$ref"].rsplit("/", 1)[-1]]
+def items_for(response_format, key="e1", cls=None):
+    """The answer shape one entity was offered, through its shared definition.
+
+    The step asks per class, so an entity with two candidates holds one shape
+    per class. ``cls`` picks one; without it the first is the one a test
+    asking for "the" shape means.
+    """
+
+    def resolve(slot):
+        if "$ref" in slot:
+            return response_format["$defs"][slot["$ref"].rsplit("/", 1)[-1]]
+        return slot
+
+    slot = resolve(response_format["properties"]["fillable"]["properties"][key])
+    if "items" not in slot and "properties" in slot:
+        held = slot["properties"]
+        slot = resolve(held[cls] if cls is not None else next(iter(held.values())))
     return slot["items"]
 
 
-def enums_of(response_format):
+def enums_of(response_format, cls=None):
     """The property enumeration each entity was offered, per entity."""
     offered = response_format["properties"]["fillable"]["properties"]
-    return {key: items_for(response_format, key)["enum"] for key in offered}
+    return {key: items_for(response_format, key, cls)["enum"] for key in offered}
 
 
 def _sentence_about_several_values(content):
@@ -409,7 +422,10 @@ class TestThePerEntityPropertyEnum:
         only the first would rule out a value the second may well state."""
         client = MultiStepClient(plan=UNION_PLAN, fillable={"fillable": {"e1": ["name"], "e2": ["name"]}})
         agent(client).run(request())
-        assert enums_of(fillable_formats(client)[0])["e1"] == ["name", "jobTitle", "isbn", "worksFor", "author"]
+        # Per class now: the union is what the two lists are between them.
+        held = fillable_formats(client)[0]
+        assert enums_of(held, "Person")["e1"] == ["name", "jobTitle", "worksFor"]
+        assert enums_of(held, "Book")["e1"] == ["name", "isbn", "author"]
 
     def test_the_property_schema_carries_a_title(self):
         """LangChain rejects a response format without one, and every cell of
@@ -418,7 +434,7 @@ class TestThePerEntityPropertyEnum:
 
     def test_the_prompt_names_each_entity_with_its_class_and_its_properties(self):
         content = fillable_system(self.sent())
-        assert 'e1 ("Ada"), Person:' in content
+        assert 'e1 ("Ada"), Person, as Person:' in content
         for name in ("name", "jobTitle", "worksFor"):
             assert f"\n  {name}" in content, name
 
@@ -429,8 +445,9 @@ class TestThePerEntityPropertyEnum:
         content = fillable_system(self.sent())
         assert "worksFor (points at e2)" in content
 
-    def test_a_literal_is_left_unannotated(self):
+    def test_a_literal_says_its_type(self):
         content = fillable_system(self.sent())
+        assert "name (string)" in content
         assert "name (points at" not in content
 
     def test_the_property_step_reads_the_whole_document(self):
@@ -1043,14 +1060,17 @@ class TestEachStepAlone:
             PlannedEntity(key="e1", classes=("Person",), mention="Ada"),
             PlannedEntity(key="e2", classes=("Organization",), mention="Acme"),
         )
-        assert agent(client).fillable_properties(request(), plan) == {"e1": ("name", "worksFor"), "e2": ("name",)}
+        assert agent(client).fillable_properties(request(), plan) == {
+            "e1": {"Person": ("name", "worksFor")},
+            "e2": {"Organization": ("name",)},
+        }
 
     def test_available_properties_is_what_the_step_may_choose_from(self):
         """The union over the shortlist, so a step scored on its choice is
         scored against what it was actually offered."""
         plan = (PlannedEntity(key="e1", classes=("Person",), mention="Ada"),)
         available = agent(MultiStepClient()).available_properties(request(), plan)
-        assert set(available["e1"]) == {"name", "jobTitle", "worksFor"}
+        assert set(available["e1"]["Person"]) == {"name", "jobTitle", "worksFor"}
 
     def test_extract_pins_the_id_to_the_entities_the_call_is_for(self):
         """Without this the answer cannot be joined back to the plan, and
@@ -1105,18 +1125,18 @@ class TestReadingTheAnswer:
     def test_an_answer_carrying_a_quotation_is_still_read(self):
         client = MultiStepClient(detects=[])
         plan = (PlannedEntity(key="e1", classes=("Person",), mention="Ada"),)
-        assert agent(client).fillable_properties(request(), plan) == {"e1": ("name", "worksFor")}
+        assert agent(client).fillable_properties(request(), plan) == {"e1": {"Person": ("name", "worksFor")}}
 
     def test_a_bare_name_is_still_read(self):
         """A model answering the older shape has answered the question."""
         client = MultiStepClient(detects=[], fillable={"fillable": {"e1": ["name"]}})
         plan = (PlannedEntity(key="e1", classes=("Person",), mention="Ada"),)
-        assert agent(client).fillable_properties(request(), plan) == {"e1": ("name",)}
+        assert agent(client).fillable_properties(request(), plan) == {"e1": {"Person": ("name",)}}
 
     def test_an_item_naming_no_property_is_dropped(self):
         client = MultiStepClient(detects=[], fillable={"fillable": {"e1": [{"stated": "Ada"}]}})
         plan = (PlannedEntity(key="e1", classes=("Person",), mention="Ada"),)
-        assert agent(client).fillable_properties(request(), plan) == {"e1": ()}
+        assert agent(client).fillable_properties(request(), plan) == {"e1": {"Person": ()}}
 
 
 class TestAskingForTheWordsThatStateIt:
@@ -1150,7 +1170,7 @@ class TestAskingForTheWordsThatStateIt:
         plan = (PlannedEntity(key="e1", classes=("Person",), mention="Ada"),)
         one = agent(client)
         one.fillable_properties(request(), plan)
-        assert one.fillable_answer["e1"][0] == {"property": "name", "stated": "Ada"}
+        assert one.fillable_answer["e1"]["Person"][0] == {"property": "name", "stated": "Ada"}
 
 
 class TestACallReportsOnlyWhatItWasAskedFor:
@@ -1351,7 +1371,7 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
     def run(self, fillable=None, plan=None, answers=None):
         client = MultiStepClient(
             plan=EMBEDDING_PLAN if plan is None else plan,
-            fillable=fillable or {"fillable": {"e1": ["name", "address"], "e2": ["streetAddress"]}},
+            fillable=fillable or {"fillable": {"e1": ["name", "address.streetAddress"], "e2": ["streetAddress"]}},
             answers=EMBEDDING_ANSWER if answers is None else answers,
         )
         result = agent(client, catalogue=EMBEDDING_CATALOGUE).run(embedding_request())
@@ -1408,7 +1428,7 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
         # Detect, three property calls and one extract call per entity. The
         # third property call is the object standing in `address`, which is
         # asked about whether or not the slot holding it is chosen.
-        assert client.calls == 6
+        assert client.calls == 5
         assert sorted(entity["id"] for entity in result.payload["entities"]) == ["e1", "e2"]
 
     def test_an_entity_two_holders_could_absorb_stays_at_the_top_level(self):
@@ -1544,69 +1564,86 @@ def quantity_request():
     )
 
 
-class TestTheObjectWrittenInsideAnEntityIsAskedAboutToo:
-    """The property step runs over planned entities, and an object written
-    inside one is not planned.
+class TestAPropertyInsideAnObjectIsOfferedByItsPath:
+    """A slot holding an object is not a thing a document states; what it
+    holds is.
 
-    So nothing ever chose its slots, and the extract call asked for every slot
-    the class it holds declares: a recipe's yield arrived as a quantity
-    carrying a maximum, a minimum, a unit code and a unit text that no step
-    had named, repeated in every class definition able to hold one.
-
-    The object is asked about as if it were an entity, under a key made of the
-    entity holding it and the slot it stands in. That key belongs to the one
-    step: it reaches no other, and nothing answers under it in the extract
-    call, where the object stays written inside its holder.
+    Offering the holder left the step choosing a container, and a second
+    round asking what went into it asked about every object the class could
+    hold rather than the ones anything chose. A leaf path says both at once:
+    choosing `quantity.unitText` says the document gives a unit, and that a
+    quantity is therefore stated.
     """
 
     def run(self, fillable=None):
         client = MultiStepClient(
             plan=[{"candidates": ["Person"], "mention": "Ada"}],
-            fillable=fillable or {"fillable": {"e1": ["name", "quantity"], "e1__quantity": ["unitText"]}},
+            fillable=fillable or {"fillable": {"e1": ["name", "quantity.unitText"]}},
             answers=[[{"id": "e1", "type": "Person", "name": "Ada", "quantity": [{"type": "QuantitativeValue"}]}]],
         )
         result = agent(client).run(quantity_request())
         return client, result
 
-    def test_the_step_is_asked_what_the_object_states(self):
-        client, _ = self.run()
-        assert offered_properties(client)["e1__quantity"] == ["unitText", "unitCode", "name"]
+    def test_the_holder_is_not_offered_on_its_own(self):
+        """Picking it would say a quantity is stated without saying what of
+        it, which is the question the second round existed to ask."""
+        offered = offered_properties(self.run()[0])["e1"]
+        assert "quantity" not in offered
 
-    def test_the_question_says_which_slot_of_which_entity_it_is_about(self):
-        client, _ = self.run()
-        listed = "\n".join(fillable_system(client, where) for where in range(len(fillable_formats(client))))
-        assert 'the object written into quantity of e1 ("Ada")' in listed
+    def test_its_leaves_are_offered_instead(self):
+        offered = offered_properties(self.run()[0])["e1"]
+        assert "quantity.unitText" in offered and "quantity.unitCode" in offered
 
-    def test_what_it_chose_inside_is_what_the_object_carries(self):
+    def test_choosing_a_leaf_chooses_the_slot_that_holds_it(self):
+        _, result = self.run()
+        assert "quantity" in result.properties_chosen["e1"]
+
+    def test_the_object_carries_what_was_chosen_under_it(self):
         client, _ = self.run()
         inside = embedded_in(extract_format(client), "quantity")
         assert sorted(inside["properties"]) == ["id", "type", "unitText"]
 
-    def test_what_it_chose_inside_is_required_inside(self):
-        """The same trade the top level makes: the step was asked which
-        properties the document states and it named this one, so a call that
-        may omit it asks the question twice and takes the cheaper answer."""
-        client, _ = self.run()
-        assert "unitText" in embedded_in(extract_format(client), "quantity")["required"]
+    def test_every_object_can_decline_what_was_chosen_inside(self):
+        """Whether a document states a property of an object is a claim about
+        one of them, and the objects do not exist until the answer does: a
+        page giving a unit for one quantity and not the next would have to
+        invent the second. Each subset leaves its own way out, so the test is
+        that there is one rather than which."""
+        for profile, declines in (("openai", "null"), ("anthropic", "absent")):
+            client = MultiStepClient(
+                plan=[{"candidates": ["Person"], "mention": "Ada"}],
+                fillable={"fillable": {"e1": ["name", "quantity.unitText"]}},
+                answers=[[{"id": "e1", "type": "Person", "name": "Ada", "quantity": [{"type": "QuantitativeValue"}]}]],
+            )
+            agent(client, profile=profile).run(quantity_request())
+            inside = embedded_in(extract_format(client), "quantity")
+            slot = inside["properties"]["unitText"]
+            if declines == "null":
+                assert "null" in slot["type"], profile
+            else:
+                assert "unitText" not in (inside.get("required") or []), profile
 
-    def test_a_name_the_holder_chose_is_not_required_inside_the_object(self):
-        """The two vocabularies overlap and the questions do not. ``name`` is
-        chosen for the person, and whether the quantity written inside the
-        person is named was asked separately and answered no."""
+    def test_the_holder_still_requires_the_slot(self):
+        """The rule that a chosen property is required holds where it fixed
+        something: an entity that came back carrying its class and nothing
+        else."""
         client, _ = self.run()
-        inside = embedded_in(extract_format(client), "quantity")
-        assert "name" not in inside["properties"]
-        assert "name" not in inside["required"]
+        shape = items_of(extract_format(client), "e1")
+        assert "quantity" in shape["required"]
 
-    def test_the_class_slot_survives_whatever_was_chosen(self):
+    def test_the_class_slot_survives_beside_what_was_chosen(self):
         """It is what the embedded object's class is graded against, and no
         step was ever asked about it."""
-        client, _ = self.run(fillable={"fillable": {"e1": ["quantity"], "e1__quantity": []}})
-        inside = embedded_in(extract_format(client), "quantity")
-        assert sorted(inside["properties"]) == ["id", "type"]
-        assert "type" in inside["required"]
+        client, _ = self.run()
+        assert "type" in embedded_in(extract_format(client), "quantity")["properties"]
 
-    def test_the_object_is_not_an_entity_anywhere_outside_that_step(self):
+    def test_a_slot_nothing_was_chosen_under_is_not_offered(self):
+        """A container cannot be chosen on its own, so an object nothing
+        states anything about has no reason to be in the call."""
+        client, _ = self.run(fillable={"fillable": {"e1": ["name"]}})
+        assert "quantity" not in items_of(extract_format(client), "e1")["properties"]
+
+    def test_the_object_is_not_an_entity_anywhere(self):
         """It has no id of its own to be planned under, nothing points at it,
         and the extract call answers under the plan's keys alone."""
         client, result = self.run()
@@ -1614,25 +1651,11 @@ class TestTheObjectWrittenInsideAnEntityIsAskedAboutToo:
         assert sorted(result.properties_chosen) == ["e1"]
         assert sorted(key for fmt in client.formats if _is_keyed(fmt) for key in fmt["properties"]) == ["e1"]
 
-    def test_a_name_invented_inside_is_reported_against_the_entity_holding_it(self):
-        _, result = self.run(fillable={"fillable": {"e1": ["name"], "e1__quantity": ["sparkle"]}})
-        assert result.properties_invented == {"e1": ("sparkle",)}
-
-    def test_the_objects_share_one_call_rather_than_taking_one_each(self):
-        """Two entities of a class ask the same question, so a call per class
-        is a call per question. An object standing in a slot asks a question
-        of its own, and one call each turns a page holding a dozen into a
-        dozen calls."""
-        client = MultiStepClient(
-            plan=[
-                {"candidates": ["Person"], "mention": "Ada"},
-                {"candidates": ["Person"], "mention": "Grace"},
-            ],
-            fillable={"fillable": {"e1": ["name"], "e2": ["name"], "e1__quantity": [], "e2__quantity": []}},
-            answers=[[{"id": "e1", "type": "Person"}, {"id": "e2", "type": "Person"}]],
-        )
-        agent(client).run(quantity_request())
-        assert len(fillable_formats(client)) == 2
+    def test_one_call_asks_about_the_entity_and_everything_in_it(self):
+        """The round that asked separately is gone, so a page holding a dozen
+        objects costs no more calls than one holding none."""
+        client, _ = self.run()
+        assert len(fillable_formats(client)) == 1
 
 
 class TestASchemaThatOffersNoObjectSlot:
@@ -2086,10 +2109,10 @@ class TestAHostThatRefusesByAnsweringNothing:
         assert _refused_to_compile(ValueError("m answered with no choices, so there is nothing to read"))
 
 
-class TestWhatAPropertyHoldsIsSaid:
-    """A property taking a reference says what it could reach, and one
-    taking an object said nothing, so the step chose between a described
-    name and a bare one.
+class TestWhatAnOfferedPathSaysItHolds:
+    """Every offered path says what it reaches, holds or is. One that said
+    nothing was being compared against one that advertised the entities it
+    would reach, and the step took the fuller reading.
     """
 
     SCHEMA = {
@@ -2121,27 +2144,442 @@ class TestWhatAPropertyHoldsIsSaid:
         },
     }
 
-    def _held(self):
-        from oold.agent.extraction import _held_by
+    PLAN = (
+        PlannedEntity(key="e1", classes=("Organization",), mention="Initech"),
+        PlannedEntity(key="e2", classes=("Organization",), mention="Acme"),
+    )
 
-        return _held_by(replace(request(), schema=self.SCHEMA))
+    def _read(self, **asked):
+        from oold.agent.extraction import _readings
 
-    def test_a_property_taking_an_object_names_what_it_carries(self):
-        assert self._held()["supply"] == ("item", "requiredQuantity")
+        asked_for = replace(request(), schema=self.SCHEMA, branches={}, **asked)
+        offered = agent(MultiStepClient()).available_properties(asked_for, self.PLAN)
+        return _readings(asked_for, self.PLAN, dict(offered))["e1"]
 
-    def test_the_class_and_id_slots_are_not_named(self):
+    def test_a_path_into_an_object_is_what_is_offered(self):
+        """Not the container: picking `supply.item` implies `supply`."""
+        read = self._read()
+        assert "supply.item" in read
+        assert "supply" not in read
+
+    def test_each_path_says_how_it_reads(self):
+        """Inside is not a lesser place for a property to be: a name alone
+        is not comparable with one that says what it reaches."""
+        read = self._read()
+        assert read["supply.item"] == "string"
+        assert read["supply.requiredQuantity"] == "string"
+
+    def test_a_reference_inside_says_what_it_reaches(self):
+        assert self._read(ranges={"item": ("Organization",)})["supply.item"] == "points at e1, e2"
+
+    def test_the_class_and_id_slots_are_not_offered(self):
         """They are bookkeeping, not something the document states."""
-        assert not {"id", "type"} & set(self._held()["supply"])
+        assert not {"supply.id", "supply.type"} & set(self._read())
 
-    def test_a_property_taking_a_literal_is_not_annotated(self):
-        assert "name" not in self._held()
+    def test_a_property_taking_a_literal_says_its_type(self):
+        assert self._read()["name"] == "string"
 
     def test_the_prompt_says_it(self):
         from oold.agent.prompts import build_property_messages
 
         messages = build_property_messages(
             replace(request(), schema=self.SCHEMA),
-            {"e1": ("name", "supply")},
-            holds={"supply": ("item", "requiredQuantity")},
+            {"e1": ("name", "supply.item")},
+            readings={"e1": {"name": "string", "supply.item": "points at e2"}},
         )
-        assert "supply (holds an object with item, requiredQuantity)" in messages[0].content
+        said = messages[0].content
+        assert "supply.item (points at e2)" in said
+        assert "name (string)" in said
+
+    def test_an_entity_is_told_it_is_not_its_own_target(self):
+        """Offered `mentions (points at e1 ... e12)`, e1 read its own key in
+        the list and pointed the property at itself. Said once rather than
+        cut from each list: the targets come off the range and are the same
+        for every entity in the group, so cutting one key per entity means
+        no two of them can share a block."""
+        from oold.agent.prompts import build_property_messages
+
+        said = build_property_messages(request(), {"e1": ("name",)}, readings={"e1": {"name": "string"}})
+        assert "No property points an entity at itself." in said[0].content
+        # Still listed, which is what the sentence is there to correct.
+        assert self._read(ranges={"item": ("Organization",)})["supply.item"] == "points at e1, e2"
+
+    def test_two_entities_do_not_share_one_table(self):
+        """The same name is not the same declaration for both: read from one
+        table over the whole plan, whichever was walked last decided how it
+        read for the other."""
+        from oold.agent.extraction import _readings
+
+        asked = replace(request(), schema=self.SCHEMA, branches={})
+        plan = (*self.PLAN, PlannedEntity(key="e3", classes=("Person",), mention="Ada"))
+        offered = agent(MultiStepClient()).available_properties(asked, plan)
+        read = _readings(asked, plan, dict(offered))
+        assert set(read) == {"e1", "e2", "e3"}
+
+
+class TestAPathIntoAnObjectSurvivesToTheExtractCall:
+    """Chosen at the fillable step and then dropped from the shape it was
+    chosen for. The keep set holds `requiredQuantity.value` and the slot is
+    named `requiredQuantity`, so one flat set matched at every depth kept
+    neither, and the step was sent a supply with nowhere to put the amount.
+    """
+
+    SLOT = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "type": {"type": "string"},
+                "item": {"type": "string"},
+                "estimatedCost": {"type": "string"},
+                "requiredQuantity": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "number"},
+                        "unitText": {"type": "string"},
+                        "minValue": {"type": "number"},
+                    },
+                },
+            },
+        },
+    }
+
+    def _narrowed(self, *keep):
+        from oold.agent.extraction import _narrowed_slot
+
+        return _narrowed_slot(copy.deepcopy(self.SLOT), set(keep))["items"]["properties"]
+
+    def test_the_object_a_path_runs_through_is_kept(self):
+        assert "requiredQuantity" in self._narrowed("item", "requiredQuantity.value")
+
+    def test_only_the_properties_under_it_that_were_chosen_survive(self):
+        held = self._narrowed("item", "requiredQuantity.value")["requiredQuantity"]
+        assert set(held["properties"]) == {"value"}
+
+    def test_a_slot_no_path_names_is_still_dropped(self):
+        assert "estimatedCost" not in self._narrowed("item", "requiredQuantity.value")
+
+    def test_the_first_segment_alone_keeps_the_whole_object(self):
+        """Nothing said which of its properties to keep, so none is dropped."""
+        held = self._narrowed("requiredQuantity")["requiredQuantity"]
+        assert set(held["properties"]) == {"value", "unitText", "minValue"}
+
+
+class TestEntitiesOfferedTheSameThingShareOneBlock:
+    """Written out per entity, twenty-one ingredients were sent the same two
+    hundred lines twenty-one times to collect twenty-one answers of one word.
+    """
+
+    def _said(self, offered, readings):
+        from oold.agent.prompts import build_property_messages
+
+        return build_property_messages(request(), offered, readings=readings).__getitem__(0).content
+
+    def test_one_list_carries_both_headers(self):
+        said = self._said(
+            {"e1": ("name", "url"), "e2": ("name", "url")},
+            {"e1": {"name": "string", "url": "string"}, "e2": {"name": "string", "url": "string"}},
+        )
+        assert "e1:\ne2:\n  name (string)\n  url (string)" in said
+        assert said.count("  name (string)") == 1
+
+    def test_a_different_list_is_a_different_block(self):
+        said = self._said(
+            {"e1": ("name",), "e2": ("url",)},
+            {"e1": {"name": "string"}, "e2": {"url": "string"}},
+        )
+        assert said.count("e1:") == 1 and said.count("e2:") == 1
+        assert "  name (string)" in said and "  url (string)" in said
+
+    def test_the_same_names_reading_differently_do_not_share(self):
+        """The same path is not the same declaration for two entities, which
+        is why the readings are per entity in the first place."""
+        said = self._said(
+            {"e1": ("item",), "e2": ("item",)},
+            {"e1": {"item": "points at e2"}, "e2": {"item": "string"}},
+        )
+        assert "  item (points at e2)" in said
+        assert "  item (string)" in said
+
+
+class TestTheCatalogueIsScopedToTheCall:
+    """Scoped to the plan rather than to the call, every batch carried every
+    class on the plan and the block was byte-identical across the lot: one
+    call paid twelve thousand characters of catalogue to print seventy-nine
+    characters of offers for twenty-four entities that are all Thing.
+    """
+
+    PLAN = (
+        PlannedEntity(key="e1", classes=("Person",), mention="Ada"),
+        PlannedEntity(key="e2", classes=("Organization",), mention="Acme"),
+    )
+
+    def _system(self, *keys):
+        from oold.agent.client import CallLog as _log
+
+        client = MultiStepClient()
+        held = agent(client, name="schema-dump-catalog-enforced")
+        held.enforcement = held.enforcement.with_catalogue(("Person", "Organization")).with_catalogue_text((
+            "- Person\n  a human",
+            "- Organization\n  a body",
+        ))
+        asked = request()
+        offered = held.available_properties(asked, self.PLAN)
+        held._ask_fillable(asked, _log(), self.PLAN, {key: offered[key] for key in keys})
+        return fillable_system(client)
+
+    def test_only_the_class_this_call_asks_about_is_described(self):
+        said = self._system("e1")
+        assert "a human" in said
+        assert "a body" not in said
+
+    def test_the_other_call_gets_the_other_class(self):
+        said = self._system("e2")
+        assert "a body" in said
+        assert "a human" not in said
+
+    def test_a_call_over_both_describes_both(self):
+        said = self._system("e1", "e2")
+        assert "a human" in said and "a body" in said
+
+
+class TestAnObjectsLinkComesWithWhatIsChosenInside:
+    """A reified relation says nothing without the end it is about. The step
+    chose how much and not what of, the fill schema was narrowed to exactly
+    that, and the slot that could have carried the pairing was not in the
+    grammar at all.
+    """
+
+    def _implied(self, answered, offered, ranges=None, classes=("Organization",)):
+        """The step answers per class, so the fixtures name one."""
+        from oold.agent.extraction import _with_implied_links
+
+        asked = replace(request(), ranges=ranges or {"item": ("Organization",)})
+        plan = (PlannedEntity(key="e2", classes=classes, mention="Acme"),)
+        held = {key: {"Thing": tuple(names)} for key, names in answered.items()}
+        shown = {key: {"Thing": tuple(names)} for key, names in offered.items()}
+        return _with_implied_links(held, shown, asked, plan)["e1"]["Thing"]
+
+    def test_the_link_is_added_beside_what_was_chosen(self):
+        held = self._implied(
+            {"e1": ("supply.requiredQuantity.value",)},
+            {"e1": ("supply.item", "supply.requiredQuantity.value")},
+        )
+        assert "supply.item" in held
+
+    def test_what_was_chosen_is_kept(self):
+        held = self._implied(
+            {"e1": ("supply.requiredQuantity.value",)},
+            {"e1": ("supply.item", "supply.requiredQuantity.value")},
+        )
+        assert "supply.requiredQuantity.value" in held
+
+    def test_a_link_already_chosen_is_not_repeated(self):
+        held = self._implied(
+            {"e1": ("supply.item", "supply.requiredQuantity.value")},
+            {"e1": ("supply.item", "supply.requiredQuantity.value")},
+        )
+        assert held.count("supply.item") == 1
+
+    def test_a_link_reaching_nothing_on_this_page_is_not_added(self):
+        """What the amount is about cannot be something the plan does not
+        hold."""
+        held = self._implied(
+            {"e1": ("supply.requiredQuantity.value",)},
+            {"e1": ("supply.item", "supply.requiredQuantity.value")},
+            classes=("Person",),
+        )
+        assert "supply.item" not in held
+
+    def test_a_link_outside_the_object_is_left_alone(self):
+        held = self._implied(
+            {"e1": ("supply.requiredQuantity.value",)},
+            {"e1": ("supply.item", "supply.requiredQuantity.value", "tool.item")},
+        )
+        assert "tool.item" not in held
+
+    def test_a_top_level_choice_implies_nothing(self):
+        held = self._implied({"e1": ("name",)}, {"e1": ("name", "supply.item")})
+        assert held == ("name",)
+
+    def test_every_object_on_the_path_contributes(self):
+        """A path chosen three deep was chosen inside two objects."""
+        from oold.agent.extraction import _prefixes
+
+        assert _prefixes("supply.requiredQuantity.value") == ("supply", "supply.requiredQuantity")
+
+
+class TestAPathIsDescribedByThePropertyItNames:
+    """The text is keyed by property name and the offer is a dotted path, so
+    every path inside an object arrived bare. Of 526 paths offered for one
+    entity, 445 said nothing about themselves, and the step chose from the 81
+    that did.
+    """
+
+    def _said(self, offered, text):
+        from oold.agent.prompts import build_property_messages
+
+        asked = replace(request(), property_text=text)
+        return build_property_messages(asked, offered, readings={"e1": {}})[0].content
+
+    def test_a_path_takes_the_description_of_its_last_segment(self):
+        said = self._said({"e1": ("supply.requiredQuantity",)}, {"requiredQuantity": "How much is needed."})
+        assert "supply.requiredQuantity: How much is needed." in said
+
+    def test_a_path_with_its_own_entry_prefers_it(self):
+        """A corpus that describes the path itself has said something more
+        specific than the property's own gloss."""
+        said = self._said(
+            {"e1": ("supply.item",)},
+            {"item": "An entry in a list.", "supply.item": "What the supply is for."},
+        )
+        assert "supply.item: What the supply is for." in said
+        assert "An entry in a list" not in said
+
+    def test_a_top_level_property_is_unaffected(self):
+        said = self._said({"e1": ("name",)}, {"name": "A name."})
+        assert "name: A name." in said
+
+    def test_a_path_whose_property_is_undescribed_stays_bare(self):
+        said = self._said({"e1": ("supply.position",)}, {"name": "A name."})
+        assert "  supply.position\n" in said or said.rstrip().endswith("  supply.position")
+
+
+class TestAClassIsAskedOnlyForWhatItHas:
+    """The union is what the step was offered; it is not what each class
+    declares. Merged into every arm, a property chosen against one candidate
+    became required on the other: a material offered `Substance` or `Product`
+    had `size` chosen and the grammar then demanded `size` of `Substance`,
+    which declares no such thing. The same prompt printed the class with no
+    properties above and a schema demanding one below.
+    """
+
+    def _arms(self, chosen):
+        client = MultiStepClient(
+            plan=UNION_PLAN,
+            fillable={"fillable": {"e1": list(chosen), "e2": ["name"]}},
+        )
+        agent(client, k=2).run(request())
+        held = next(fmt for fmt in reversed(client.formats) if fmt and "jobTitle" in json.dumps(fmt))
+        return {
+            name: sorted(body.get("properties") or {}) for name, body in ((held.get("$defs") or {}) or {}).items()
+        } or {"inline": sorted(_properties_in(held))}
+
+    def test_a_property_the_class_does_not_declare_is_not_on_its_arm(self):
+        """`jobTitle` is Person's; `Book` is the other candidate for e1."""
+        arms = self._arms(["name", "jobTitle"])
+        for name, props in arms.items():
+            if name.startswith("Book"):
+                assert "jobTitle" not in props, (name, props)
+
+    def test_the_class_that_declares_it_keeps_it(self):
+        arms = self._arms(["name", "jobTitle"])
+        held = [props for name, props in arms.items() if name.startswith("Person")]
+        assert held and all("jobTitle" in props for props in held), arms
+
+    def test_an_inherited_property_survives_on_every_arm(self):
+        """`name` is Thing's, so every class below it has one."""
+        arms = self._arms(["name", "jobTitle"])
+        assert all("name" in props for props in arms.values()), arms
+
+
+def _properties_in(schema):
+    """Every property name anywhere in a schema, for an inlined union."""
+    found = set()
+    if isinstance(schema, dict):
+        found |= set(schema.get("properties") or {})
+        for value in schema.values():
+            found |= _properties_in(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            found |= _properties_in(value)
+    return found
+
+
+class TestTheWordsAndTheGrammarAgree:
+    """The prose names the properties to report and the grammar requires
+    them. Taken off the last arm built, the words quoted whichever class was
+    processed last: the prose asked for one property while the other branch
+    required six, and the one way to obey both was to answer as the narrower
+    class, losing what the wider one carried.
+    """
+
+    def _sent(self, chosen):
+        client = MultiStepClient(
+            plan=UNION_PLAN,
+            fillable={"fillable": {"e1": list(chosen), "e2": ["name"]}},
+        )
+        agent(client, k=2).run(request())
+        listed = [
+            m.content.split("Report only these properties for them:")[1].split("Another call")[0]
+            for turns in client.messages
+            for m in turns
+            if m.role == "system" and "Report only these properties" in m.content
+        ]
+        return next(one for one in listed if 'e1 ("Ada")' in one)
+
+    def test_a_property_only_one_arm_carries_is_still_asked_for(self):
+        listed = self._sent(["name", "jobTitle"])
+        assert "jobTitle" in listed, listed
+
+    def test_what_every_arm_carries_is_asked_for_too(self):
+        assert "name" in self._sent(["name", "jobTitle"])
+
+
+class TestTwoEntitiesThatChoseForDifferentClasses:
+    """A group shares one pair of branches, so two entities in it share the
+    arms. Grouped on the union alone, the arms were built from whichever
+    entity came first: one that said "as a Book the document states its name"
+    was sent arms requiring `name` on Person and nothing on Book, which is
+    the steering the per-class answer exists to remove.
+    """
+
+    def _arms(self, first, second):
+        client = MultiStepClient(
+            plan=[
+                {"candidates": ["Person", "Book"], "mention": "Ada"},
+                {"candidates": ["Person", "Book"], "mention": "Grace"},
+            ],
+            fillable={"fillable": {"e1": first, "e2": second}},
+            answers=[[{"id": "e1", "type": "Person"}, {"id": "e2", "type": "Book"}]],
+        )
+        agent(client, k=2, profile="google").run(request())
+        fmt = next(f for f in client.formats if f and any(n.startswith("Person") for n in (f.get("$defs") or {})))
+        defs = fmt["$defs"]
+
+        def arms(key):
+            held = fmt["properties"][key]
+            refs = held.get("anyOf") or [held]
+            return {
+                defs[one["$ref"].rsplit("/", 1)[-1]]["properties"]["type"]["const"]: defs[
+                    one["$ref"].rsplit("/", 1)[-1]
+                ].get("required")
+                for one in refs
+            }
+
+        return arms("e1"), arms("e2")
+
+    def test_each_entity_gets_the_arms_it_chose_for(self):
+        first, second = self._arms({"Person": ["name"], "Book": []}, {"Person": [], "Book": ["name"]})
+        assert "name" in (first.get("Person") or []), first
+        assert "name" in (second.get("Book") or []), second
+
+    def test_neither_is_pushed_toward_the_class_it_did_not_choose(self):
+        first, second = self._arms({"Person": ["name"], "Book": []}, {"Person": [], "Book": ["name"]})
+        assert "name" not in (first.get("Book") or []), first
+        assert "name" not in (second.get("Person") or []), second
+
+    def test_the_same_attribution_shares_one_definition(self):
+        """The split is not a reason to stop sharing what agrees."""
+        client = MultiStepClient(
+            plan=[
+                {"candidates": ["Person", "Book"], "mention": "Ada"},
+                {"candidates": ["Person", "Book"], "mention": "Grace"},
+            ],
+            fillable={"fillable": {"e1": {"Person": ["name"], "Book": []}, "e2": {"Person": ["name"], "Book": []}}},
+            answers=[[{"id": "e1", "type": "Person"}, {"id": "e2", "type": "Person"}]],
+        )
+        agent(client, k=2, profile="google").run(request())
+        fmt = next(f for f in client.formats if f and any(n.startswith("Person") for n in (f.get("$defs") or {})))
+        assert len(fmt["$defs"]) == 2, sorted(fmt["$defs"])

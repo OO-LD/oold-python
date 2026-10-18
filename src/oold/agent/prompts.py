@@ -13,6 +13,8 @@ are shared is identical across arms, character for character.
 from __future__ import annotations
 
 import json
+import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -101,7 +103,10 @@ _PROPERTY_TASK = (
     "value itself appears in the text, in some spelling of it. Answer only "
     "from what the text in front of you says, never from what you know about "
     "the subject. A property the document makes likely, or that the entity "
-    "would usually have, or that you could fill from memory, is not stated."
+    "would usually have, or that you could fill from memory, is not stated. "
+    "An entity is listed among the targets of its own properties because the "
+    "targets are read off the range; it is not one. No property points an "
+    "entity at itself."
 )
 """The rule the corpus actually applies, said out loud.
 
@@ -282,8 +287,20 @@ def selection_schema(catalogue: tuple[str, ...], k: int) -> dict[str, Any]:
     }
 
 
+def as_per_class(offered: Mapping[str, Any]) -> dict[str, dict[str, Sequence[str]]]:
+    """An offer read as a list per class, whatever shape the caller holds.
+
+    The step asks per class, because a property belongs to one and choosing
+    it settles which class the entity is. A caller with nothing to say about
+    classes gives a bare list and means "these, whatever it turns out to be":
+    read as one unnamed class rather than refused, the way the answer side
+    reads a bare list as the same list for every class it offered.
+    """
+    return {key: dict(value) if isinstance(value, Mapping) else {"": list(value)} for key, value in offered.items()}
+
+
 def property_schema(
-    offered: Mapping[str, Sequence[str]], evidence: bool = False, flags: bool = False
+    offered: Mapping[str, Mapping[str, Sequence[str]]], evidence: bool = False, flags: bool = False
 ) -> dict[str, Any]:
     """The answer shape the property step asks for.
 
@@ -306,7 +323,10 @@ def property_schema(
     """
     if not offered:
         raise ValueError("the property step needs at least one entity with properties, or there is nothing to ask")
-    empty = [key for key, names in offered.items() if not names]
+    offered = as_per_class(offered)
+    empty = [
+        f"{key} as {cls}" for key, per_class in offered.items() for cls, names in per_class.items() if not names
+    ] + [key for key, per_class in offered.items() if not per_class]
     if empty:
         raise ValueError(f"no property is available for {', '.join(empty)}, so the enumeration would admit nothing")
     # One enumeration per distinct property set, shared by every entity that
@@ -316,13 +336,33 @@ def property_schema(
     # Anthropic refused as too complex, where four shared ones compile.
     shapes: dict[tuple[str, ...], str] = {}
     defs: dict[str, Any] = {}
-    for names in offered.values():
-        shape = tuple(names)
-        if shape in shapes:
-            continue
-        identifier = f"properties{len(shapes) + 1}"
-        shapes[shape] = identifier
-        defs[identifier] = _property_set(list(shape), evidence, flags)
+    for per_class in offered.values():
+        for names in per_class.values():
+            shape = tuple(names)
+            if shape in shapes:
+                continue
+            identifier = f"properties{len(shapes) + 1}"
+            shapes[shape] = identifier
+            defs[identifier] = _property_set(list(shape), evidence, flags)
+
+    def _per_entity(per_class: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+        """One entity's answer: a list per class it could be.
+
+        Not one list over the shortlist pooled. A property one candidate
+        declares, chosen against an entity answered as the other, committed
+        the extract call to a class nothing had asked for.
+        """
+        if list(per_class) == [""]:
+            # One unnamed class: the caller said nothing about classes, so
+            # the answer is the list it would have given before.
+            return {"$ref": f"#/$defs/{shapes[tuple(per_class[''])]}"}
+        return {
+            "type": "object",
+            "properties": {cls: {"$ref": f"#/$defs/{shapes[tuple(names)]}"} for cls, names in per_class.items()},
+            "required": list(per_class),
+            "additionalProperties": False,
+        }
+
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "FillableProperties",
@@ -332,7 +372,7 @@ def property_schema(
         "properties": {
             "fillable": {
                 "type": "object",
-                "properties": {key: {"$ref": f"#/$defs/{shapes[tuple(names)]}"} for key, names in offered.items()},
+                "properties": {key: _per_entity(per_class) for key, per_class in offered.items()},
                 "required": list(offered),
                 "additionalProperties": False,
             }
@@ -390,12 +430,43 @@ def _property_item(names: list[str], evidence: bool) -> dict[str, Any]:
     }
 
 
+_BARE = bool(os.environ.get("OOLD_BARE_OFFER"))
+"""Whether the offer carries only names and readings, the catalogue being
+the place a property is defined. A measurement switch: the offer is 80 per
+cent of the fillable message and most of it is description the entry above
+already carries."""
+
+_BUDGET = 320
+"""How much of a description an offer line may carry.
+
+A budget and not a sentence count. Cut at the first sentence, a vocabulary
+that states its own meaning first and a profile's refinement second loses the
+refinement, which is the half that tells one property from another: `supply`
+arrived as "A sub-property of instrument." Cut at nothing, schema.org's entry
+for `value` spends four hundred characters on Unicode digits, once per path,
+on hundreds of paths.
+"""
+
+
+def _gloss(text: str | None) -> str:
+    """What a property is, from whatever the corpus holds, within the budget."""
+    if not text:
+        return ""
+    flat = text.replace("\\n", " ").replace("\n", " ")
+    held = " ".join(re.sub(r"\[\[([^\]]+)\]\]", lambda found: found.group(1), flat).split())
+    kept: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s", held):
+        if kept and sum(len(one) + 1 for one in kept) + len(sentence) > _BUDGET:
+            break
+        kept.append(sentence)
+    return " ".join(kept)
+
+
 def build_property_messages(
     request: ExtractionRequest,
-    offered: Mapping[str, Sequence[str]],
+    offered: Mapping[str, Mapping[str, Sequence[str]]],
     named: Mapping[str, str] | None = None,
-    points_at: Mapping[str, Sequence[str]] | None = None,
-    holds: Mapping[str, Sequence[str]] | None = None,
+    readings: Mapping[str, Mapping[str, str]] | None = None,
     enforcement: Enforcement | None = None,
     flags: bool = False,
 ) -> list[Message]:
@@ -406,45 +477,65 @@ def build_property_messages(
     answer shape, because an arm that shows no schema still has to say what the
     names are before it can ask which of them the document fills.
 
-    ``holds`` names, per property that takes an object, what that object
-    carries. A property taking a reference is annotated with the entities it
-    could reach and a property taking an object was annotated with nothing,
-    so the step chose between a described name and a bare one: offered
-    `supply`, which holds the thing and how much of it, beside
-    `recipeIngredient`, which holds a list, it took the name that reads like
-    the document two times in three.
+    ``readings`` says, per planned entity, of each path it is offered what
+    that path reaches, holds or takes. A name on its own is not comparable with one that says
+    what it reaches: offered beside `material (points at e8 ... e28)`, a bare
+    `supply.item` advertised nothing while admitting the same twenty-one
+    ingredients, and the step took the one that read fuller. Neither inside nor
+    further along a path is a lesser place for a property to be, so every
+    offered path carries a reading and none is offered as a bare name.
 
-    ``points_at`` names, per node-valued property, the planned entities its
-    range admits. The step otherwise chooses on the name alone and picks the
-    one that reads like the document: a recipe page with its ingredients
-    planned as `HowToSupply` had `recipeIngredient` chosen over `supply`, and
-    `recipeIngredient` ranges over `ItemList`, so the fill step pinned it to
-    the sections and every ingredient came out isolated. The range decides
-    which property can hold the plan, and the step choosing could not see it.
+    What a link admits is the plan filtered by its range, which is what decides
+    whether a property can hold the entities at all. A recipe page with its
+    ingredients planned as `HowToSupply` had `recipeIngredient` chosen over
+    `supply.item`, and `recipeIngredient` ranges over `ItemList`, so the fill
+    step pinned it to the sections and every ingredient came out isolated.
     """
+    offered = as_per_class(offered)
     described = request.property_text or {}
-    reach = points_at or {}
-    carried = holds or {}
+    reads = readings or {}
 
-    def _line(name: str) -> str:
-        text = f"  {name}: {described[name]}" if name in described else f"  {name}"
-        if name in carried:
-            return f"{text} (holds an object with {', '.join(carried[name])})"
-        if name not in reach:
-            return text
-        targets = ", ".join(reach[name])
-        return f"{text} (points at {targets})" if targets else f"{text} (points at nothing in this plan)"
+    def _line(name: str, under: Mapping[str, str]) -> str:
+        # By the property, not by the path it was reached along. The text is
+        # keyed by property name and the offer is a dotted path, so every
+        # path inside an object arrived bare: `supply.item (points at e2,
+        # e3)` and `supply.requiredQuantity.value (number)` beside `text: The
+        # textual content of this CreativeWork. (string)`. Of 526 paths
+        # offered for one entity, 445 said nothing about themselves, and the
+        # step chose from the 81 that did.
+        # The catalogue states every property; whether the offer restates it
+        # is a question with an answer, so it is a switch and not a choice.
+        gloss = "" if _BARE else _gloss(described.get(name) or described.get(name.rsplit(".", 1)[-1]))
+        text = f"  {name}: {gloss}" if gloss else f"  {name}"
+        return f"{text} ({under[name]})" if name in under else text
 
-    if described or reach or carried:
+    if described or reads:
         # One line per property, because a comment does not fit beside a name
         # and the step is choosing between them rather than scanning a list.
+        # Entities offering the same paths with the same readings share one
+        # block. Written out per entity, twenty-one ingredients were sent the
+        # same two hundred lines twenty-one times, 211 KB of a 229 KB request,
+        # to collect twenty-one answers of one word.
+        blocks: dict[tuple[object, ...], list[tuple[str, str]]] = {}
+        for key, per_class in offered.items():
+            under = reads.get(key) or {}
+            for cls, names in per_class.items():
+                shape = (tuple(names), tuple(under.get(name, "") for name in names))
+                blocks.setdefault(shape, []).append((key, cls))
         lines: list[str] = []
-        for key, names in offered.items():
-            lines.append(f"{(named or {}).get(key) or key}:")
-            lines += [_line(name) for name in names]
+        for (names, _), held in blocks.items():
+            lines += [
+                f"{(named or {}).get(key) or key}, as {cls}:" if cls else f"{(named or {}).get(key) or key}:"
+                for key, cls in held
+            ]
+            lines += [_line(name, reads.get(held[0][0]) or {}) for name in names]
         listed = "\n".join(lines)
     else:
-        listed = "\n".join(f"{(named or {}).get(key) or key}: {', '.join(names)}" for key, names in offered.items())
+        listed = "\n".join(
+            f"{(named or {}).get(key) or key}{f', as {cls}' if cls else ''}: {', '.join(names)}"
+            for key, held in offered.items()
+            for cls, names in held.items()
+        )
     # The form is said in words as well as declared in the schema, because a
     # condition that sends no schema leaves the words the only place it is
     # stated: asked for flags with the grammar off, the step was sent a

@@ -3138,20 +3138,30 @@ def _stated_objects(node: Any, source: str | None = None) -> list[tuple[str, dic
     `item` and each `required_quantity` twice, and where a supply named the
     procedure itself the second copy was a self-loop, `Cake -> item -> Cake`.
 
-    Nothing is lost by dropping it. The reader reifies an embedded object into
-    an entity of its own and the edge is drawn from that, which is the node
-    the relation is actually about.
+    An embedded object is given the id the reader will reify it under,
+    ``<holder>-<property>-<index>``, counting from one and counting a lone
+    object as the first. Dropping it entirely instead left the record unable
+    to tell a model that asserted three correct links from one that asserted
+    none: both came back with no links at all, because the only thing stating
+    them was an object with no id.
+
+    Only a string-valued property becomes an edge, so minting a name for an
+    object the reader folds into a scalar rather than into an entity adds
+    nothing: a quantity written in place is not a reference and is not read
+    as one here either.
     """
     found: list[tuple[str, dict[str, Any]]] = []
-    if isinstance(node, dict):
-        here = _entity_id(node)
-        if here is not None:
-            found.append((here, node))
-        for value in node.values():
-            found.extend(_stated_objects(value, here))
-    elif isinstance(node, list):
-        for value in node:
-            found.extend(_stated_objects(value, source))
+    if not isinstance(node, dict):
+        return found
+    here = _entity_id(node) or source
+    if here is None:
+        return found
+    found.append((here, node))
+    for prop, value in node.items():
+        items = value if isinstance(value, list) else [value]
+        for index, item in enumerate(items, start=1):
+            if isinstance(item, dict):
+                found.extend(_stated_objects(item, f"{here}-{prop}-{index}"))
     return found
 
 

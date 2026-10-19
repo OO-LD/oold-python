@@ -1506,6 +1506,62 @@ class TestAnEmbeddingAbsorbsThePlannedEntity:
         assert links == [Edge(source="s1", prop="item", target="e2")]
         assert dangling == []
 
+    def test_an_embedded_object_with_no_id_still_states_its_edge(self):
+        """The fill step mints no id for an embedded object, so this is the
+        shape a real answer takes and the one above is not.
+
+        Dropped, the record could not tell a model that asserted three correct
+        links from one that asserted none: both came back with no links at
+        all. The id is the one the reader reifies the object under, so the
+        edge and the node it starts at are the same node."""
+        from oold.agent.extraction import _edges_of
+
+        answered = [
+            {
+                "id": "e1",
+                "type": "HowTo",
+                "supply": [
+                    {"type": "HowToSupply", "item": "e2"},
+                    {"type": "HowToSupply", "item": "e3"},
+                ],
+            },
+            {"id": "e2", "type": "Product", "name": "Milk"},
+            {"id": "e3", "type": "Product", "name": "Sugar"},
+        ]
+        links, dangling = _edges_of(answered, {"item": ("Thing",)})
+        assert links == [
+            Edge(source="e1-supply-1", prop="item", target="e2"),
+            Edge(source="e1-supply-2", prop="item", target="e3"),
+        ]
+        assert dangling == []
+
+    def test_a_lone_embedded_object_counts_as_the_first(self):
+        """The reader numbers from one and numbers a bare object as one, so a
+        property holding a single object and one holding a list of one name
+        the same node."""
+        from oold.agent.extraction import _edges_of
+
+        answered = [
+            {"id": "e1", "type": "HowTo", "supply": {"type": "HowToSupply", "item": "e2"}},
+            {"id": "e2", "type": "Product", "name": "Milk"},
+        ]
+        links, _ = _edges_of(answered, {"item": ("Thing",)})
+        assert links == [Edge(source="e1-supply-1", prop="item", target="e2")]
+
+    def test_the_holder_states_no_edge_its_object_stated(self):
+        """`supply.item` is the supply's, and a `HowTo` has no `item`. Read
+        the other way every link inside an embedded object was asserted twice,
+        once from a class whose branch does not declare it, and a supply
+        naming its own procedure became a self-loop on that procedure."""
+        from oold.agent.extraction import _edges_of
+
+        answered = [
+            {"id": "e1", "type": "HowTo", "supply": [{"type": "HowToSupply", "item": "e1"}]},
+        ]
+        links, dangling = _edges_of(answered, {"item": ("Thing",)})
+        assert [edge.source for edge in links] == ["e1-supply-1"]
+        assert not any(edge.source == edge.target for edge in [*links, *dangling])
+
     def test_the_record_is_serialisable(self):
         _, result = self.run()
         described = result.describe()

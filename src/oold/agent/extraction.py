@@ -3125,14 +3125,26 @@ def _edges_of(
 def _stated_objects(node: Any, source: str | None = None) -> list[tuple[str, dict[str, Any]]]:
     """Each object an answered entity holds, with the id an edge from it starts at.
 
-    Its own id where it states one and the holder's otherwise, which is the
-    reading :func:`_emitted_ids` already takes of an id written inside an
-    entity: the object is a thing something may point at, so it is also a
-    thing something may be pointed at from.
+    Its own id, and only its own. An object that states none states no edge
+    either: whatever it points at, it points at from itself, and the holder
+    is not where that arrow starts.
+
+    Read the other way, as it was, every link inside an embedded object was
+    asserted a second time from the entity holding it. A `HowToSupply` is
+    written inside a `HowTo` and carries no id, because the fill step mints
+    none for an embedded object, so `supply.item` came back as both
+    `supply -> Flour`, which the answer says, and `HowTo -> Flour`, which it
+    does not and which no branch of the schema admits. One recipe drew each
+    `item` and each `required_quantity` twice, and where a supply named the
+    procedure itself the second copy was a self-loop, `Cake -> item -> Cake`.
+
+    Nothing is lost by dropping it. The reader reifies an embedded object into
+    an entity of its own and the edge is drawn from that, which is the node
+    the relation is actually about.
     """
     found: list[tuple[str, dict[str, Any]]] = []
     if isinstance(node, dict):
-        here = _entity_id(node) or source
+        here = _entity_id(node)
         if here is not None:
             found.append((here, node))
         for value in node.values():

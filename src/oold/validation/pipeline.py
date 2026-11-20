@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import traceback
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -175,7 +175,7 @@ def _read(path: Path) -> Any:
 
 
 @contextmanager
-def _guard(run: _Run, check_id: str, target: str) -> Iterator[None]:
+def _guard(run: _Run, check_id: str, target: str) -> Generator[None]:
     """Record an unexpected exception as a fault of ``check_id`` rather than a finding.
 
     A check raising something it does not expect is a defect in this package, and the two ways

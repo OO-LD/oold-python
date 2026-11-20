@@ -341,6 +341,17 @@ branch = true
 source = ["src"]
 
 [[tool.ty.overrides]]
+# The parity tests build the same model over both bindings by iterating a
+# `base` variable whose type is a union of the two classes. ty cannot compute
+# an MRO over a union base; the pattern is correct at runtime and is the whole
+# point of these files. ty 0.0.107 exits 1 on warnings, so a tolerated warning
+# is no longer an option - it is silenced where it is deliberate.
+include = ["tests/test_compat_parity*.py", "examples/check_binding_features.py"]
+
+[tool.ty.overrides.rules]
+unsupported-base = "ignore"
+
+[[tool.ty.overrides]]
 # The examples carry one deliberate blanket `# type: ignore` on an ungated
 # optional chain (wiki_data). Under this repo's config the silenced rule is
 # already off, so ty reports the directive as unused - but it is load-bearing

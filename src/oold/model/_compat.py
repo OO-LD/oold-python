@@ -158,6 +158,15 @@ class LinkedApiMixin(GenericLinkedBaseModel):
         ``GenericLinkedBaseModel`` only declares this abstract, so without an
         implementation it silently returns ``None`` - which would break the
         downstream callers and the type registry alike.
+
+        This answers **identity**: it merges the ``$id`` with the ``type``
+        field's default(s), which are the instances' rdf:type, so the registry
+        can resolve a document's ``type`` back to a class. It is not a
+        **location** and must not be used as one - a consumer dereferences a
+        location, and the two only coincide sometimes.
+        ``wiki_data.Person`` answers ``["http://www.wikidata.org/entity/Q5",
+        "Item:Q5"]`` and publishes no schema at either. Emitting
+        ``x-oold-range`` uses ``$id`` alone; see ``_AutoLink.range_iri``.
         """
         schema = getattr(cls, "model_config", {}).get("json_schema_extra") or {}
         if callable(schema):
@@ -261,21 +270,23 @@ class LinkedApiMixin(GenericLinkedBaseModel):
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Any:
+        from oold.model import _controller_types
         from oold.model._descriptor import _TYPE_REGISTRY
 
         # root must be the binding base: import_json only falls back to the
         # given class when the two differ, which is how a payload without a
         # type IRI still constructs.
-        return import_json(BaseModel, cls._root_cls(), cls, data, _TYPE_REGISTRY)
+        return import_json(BaseModel, cls._root_cls(), cls, data, _TYPE_REGISTRY, _controller_types)
 
     def to_jsonld(self) -> dict[str, Any]:
         return export_jsonld(self, BaseModel)
 
     @classmethod
     def from_jsonld(cls, jsonld: dict[str, Any]) -> Any:
+        from oold.model import _controller_types
         from oold.model._descriptor import _TYPE_REGISTRY
 
-        return import_jsonld(BaseModel, cls._root_cls(), cls, jsonld, _TYPE_REGISTRY)
+        return import_jsonld(BaseModel, cls._root_cls(), cls, jsonld, _TYPE_REGISTRY, _controller_types)
 
     def store_jsonld(self) -> None:
         from oold.backend.interface import GetBackendParam, StoreParam, get_backend

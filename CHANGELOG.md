@@ -7,6 +7,137 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.3.3 (2026-11-20)
+
+### Bug Fixes
+
+- A bare Link[T] annotation is required, like any bare annotation
+  ([`0fe5cac`](https://github.com/OO-LD/oold-python/commit/0fe5cac36a3a662d7965409ddf9973cbdaba7f8f))
+
+- Review findings on the requiredness derivation
+  ([`9388510`](https://github.com/OO-LD/oold-python/commit/9388510bc7c8e3594654ececa2f002ab9cb823eb))
+
+
+## v2.3.2 (2026-11-16)
+
+### Bug Fixes
+
+- Exclude pydantic 2.13, which is ~9x slower to construct
+  ([#178](https://github.com/OO-LD/oold-python/pull/178),
+  [`2c3a5c3`](https://github.com/OO-LD/oold-python/commit/2c3a5c38ae48f3ec9c6891f0cd8fd8250c581873))
+
+
+## v2.3.1 (2026-11-15)
+
+### Bug Fixes
+
+- **frame**: Anchor the frame on a type pinned as a default
+  ([`fa22022`](https://github.com/OO-LD/oold-python/commit/fa220221e48feb83c26879748c317457d2484012))
+
+- **frame**: Keep a $ref-valued embed out of the reference list
+  ([`a7ac1d1`](https://github.com/OO-LD/oold-python/commit/a7ac1d1d153719258fb299c3f706a58238bbe9c4))
+
+- **frame**: One reverse subframe per IRI, not per term
+  ([`74a3adf`](https://github.com/OO-LD/oold-python/commit/74a3adf44fb647aa544c7432c0e5fd78f44949c1))
+
+### Documentation
+
+- **controller**: Name controller members for what they do
+  ([`648018f`](https://github.com/OO-LD/oold-python/commit/648018fc480934b5b5185c6d0702860392e90c25))
+
+
+## v2.3.0 (2026-10-15)
+
+### Bug Fixes
+
+- One precedence rule for controllers, isolated per pydantic layer
+  ([`2b3f70d`](https://github.com/OO-LD/oold-python/commit/2b3f70dc27d42a508a90ebaa4eeca1dae0fd16a2))
+
+- Quieter registry logging, and controllers for inline documents
+  ([`37c578e`](https://github.com/OO-LD/oold-python/commit/37c578e7b81f91075e5c6ef2ce9ed993ad0e4dda))
+
+### Features
+
+- Let a class opt out of the type registries
+  ([`e501f01`](https://github.com/OO-LD/oold-python/commit/e501f0103e488d2354cd3b34a0561e1fd146c125))
+
+- Public lookup for the controller type registry
+  ([`e777b70`](https://github.com/OO-LD/oold-python/commit/e777b7091484f6aad4edbe3cc3e0419deccc23df))
+
+- Public registry lookup for the pydantic v1 models
+  ([`84b76cb`](https://github.com/OO-LD/oold-python/commit/84b76cb003e9560dc1c6c2d2262c0e363dfcc85b))
+
+- **auth**: Expose the registered credentials
+  ([`12e979b`](https://github.com/OO-LD/oold-python/commit/12e979b65e2acfe1a5342c0118df6ef6206108b2))
+
+
+## v2.2.0 (2026-09-27)
+
+### Features
+
+- **meta**: Vendor the specification 1.0.0 meta-schema
+  ([#172](https://github.com/OO-LD/oold-python/pull/172),
+  [`5a8ac8d`](https://github.com/OO-LD/oold-python/commit/5a8ac8dd99b99ea7640cb8005c73240c5a8c4fed))
+
+
+## v2.1.0 (2026-09-27)
+
+### Features
+
+- **checks**: Name the rc.4 rules a validator can enforce
+  ([#171](https://github.com/OO-LD/oold-python/pull/171),
+  [`2832dab`](https://github.com/OO-LD/oold-python/commit/2832dab5da944b2f74b26b020f9cea774578ba5e))
+
+
+## v2.0.0 (2026-09-27)
+
+### Bug Fixes
+
+- A partial export emits one schema level, composed with allOf
+  ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+- Declare an IRI-family format on emitted link properties
+  ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+- Derive x-oold-range from the target's location, not its identity
+  ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+- Emit schemas that validate against OO-LD v1.0.0-rc.3
+  ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+- Publish the document shape, not the code-generation shape
+  ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+### Documentation
+
+- Correct what a schema says about a link ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+### Features
+
+- A bare Link[T] annotation is optional ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+### Testing
+
+- Cover def pruning and the v1 requiredness spelling
+  ([#162](https://github.com/OO-LD/oold-python/pull/162),
+  [`c877216`](https://github.com/OO-LD/oold-python/commit/c877216364fa5980a97c5599f5ed05811a16d2d4))
+
+
+## v1.1.0 (2026-09-27)
+
+### Features
+
+- **meta**: Vendor OO-LD 1.0.0-rc.4 and rc.5 ([#169](https://github.com/OO-LD/oold-python/pull/169),
+  [`9ed8118`](https://github.com/OO-LD/oold-python/commit/9ed81185117faad50b086d68c9223b1d2528874e))
+
+
 ## v1.0.3 (2026-09-24)
 
 ### Bug Fixes

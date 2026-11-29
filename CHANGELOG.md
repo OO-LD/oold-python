@@ -7,6 +7,9 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.4.0 (2026-11-29)
+
+
 ## v2.3.3 (2026-11-20)
 
 ### Bug Fixes

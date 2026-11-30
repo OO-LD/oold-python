@@ -18,7 +18,7 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -197,7 +197,7 @@ class CallLog:
         *,
         attempt: int = 1,
         schema_sha256: str | None = None,
-    ) -> Iterator[list[TokenUsage]]:
+    ) -> Generator[list[TokenUsage]]:
         """Record one call, including one that raises.
 
         Yields a one-slot list to put the usage into, so a call that fails

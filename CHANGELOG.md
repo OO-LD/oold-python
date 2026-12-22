@@ -7,6 +7,9 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.0 (2026-12-22)
+
+
 ## v2.5.0 (2026-12-22)
 
 ### Build System

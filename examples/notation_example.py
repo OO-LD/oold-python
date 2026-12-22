@@ -5,10 +5,12 @@ point. Covers the notations discussed in oold-python#107:
 
 1. ``OoldField()`` with no arguments - the link target is inferred from the
    annotation, so the schema IRI is not repeated in Python.
-2. ``Link[T]`` / ``LinkList[T]`` as the whole annotation. A link has two types -
+2. ``Link[T]`` / ``LinkList[T]`` as the annotation. A link has two types -
    you read a resolved object, you may write that object *or* a reference to it -
    and these carry both, so a type checker accepts an IRI on construction and
-   still narrows the read to the target type.
+   still narrows the read to the target type. Requiredness follows the
+   annotation as for any pydantic field: bare is required, ``| None = None``
+   is optional.
 3. **Union arms** mixing a literal, an inline object and a reference.
 
 Run it:
@@ -47,8 +49,10 @@ class Person(OoldModel):
     # 1. Link[T] / LinkList[T] as the whole annotation - the recommended form.
     #    Reads give the resolved object, writes accept an object, an IRI or a
     #    JSON object, and a type checker sees both (see the coverage note below).
-    knows: LinkList["Person"] = OoldField()
-    employer: Link[Organization] = OoldField()
+    #    A bare `Link[T]` is required, exactly like a bare `id: str`; the None
+    #    arm declares the link optional, as it does for every pydantic field.
+    knows: LinkList["Person"] | None = None
+    employer: Link[Organization] | None = None
 
     # 2. the plain form: identical at runtime, no range= needed either, but a
     #    type checker only sees list[Person] and so rejects a list of IRIs

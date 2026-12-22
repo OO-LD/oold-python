@@ -7,6 +7,36 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.5.0 (2026-12-22)
+
+### Build System
+
+- Lock ty 0.0.114 and fix the agent contextmanager annotation
+  ([`e774054`](https://github.com/OO-LD/oold-python/commit/e774054db0a11ea9ffd28f7c266d2f9cfbf7737f))
+
+- Narrow Resolver.format to LinkedDataFormat
+  ([`7c2f6f5`](https://github.com/OO-LD/oold-python/commit/7c2f6f5215874842cb37fc7803859eafc37f32e2))
+
+### Testing
+
+- Cover the three bugs the ty upgrade surfaced
+  ([`77fdd6d`](https://github.com/OO-LD/oold-python/commit/77fdd6da31b6441ccbe5b5f7c02d511809fcc26e))
+
+
+## v2.4.0 (2026-11-29)
+
+
+## v2.3.3 (2026-11-20)
+
+### Bug Fixes
+
+- A bare Link[T] annotation is required, like any bare annotation
+  ([`0fe5cac`](https://github.com/OO-LD/oold-python/commit/0fe5cac36a3a662d7965409ddf9973cbdaba7f8f))
+
+- Review findings on the requiredness derivation
+  ([`9388510`](https://github.com/OO-LD/oold-python/commit/9388510bc7c8e3594654ececa2f002ab9cb823eb))
+
+
 ## v2.3.2 (2026-11-16)
 
 ### Bug Fixes

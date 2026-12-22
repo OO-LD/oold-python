@@ -261,7 +261,8 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
                 link_data[_name] = _iris
         for key, value in link_data.items():
             link_fields[key].set_value(self, value)
-        missing = [name for name, d in link_fields.items() if d.required_iri and not self._links.get(name)]
+        # presence, not truthiness: an explicitly empty list satisfies `required`
+        missing = [name for name, d in link_fields.items() if d.required_iri and name not in self._links]
         if missing:
             # see the v2 note: enforced on a true value, not on key presence
             raise ValueError(f"{', '.join(sorted(missing))} is required but not set")
@@ -293,6 +294,13 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
             if iris:
                 out[name] = iris
         return out
+
+    @__iris__.setter
+    def __iris__(self, value: dict[str, Any]) -> None:
+        # The getter-only redefinition silently dropped the mixin's setter, so
+        # a direct property assignment lost writes that __setattr__'s special
+        # case still honoured - keep both paths on the mixin's semantics.
+        LinkedApiMixin.__iris__.fset(self, value)
 
     @classmethod
     def _fields(cls) -> dict:

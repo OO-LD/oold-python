@@ -7,6 +7,22 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.5.0 (2026-12-22)
+
+### Build System
+
+- Lock ty 0.0.114 and fix the agent contextmanager annotation
+  ([`e774054`](https://github.com/OO-LD/oold-python/commit/e774054db0a11ea9ffd28f7c266d2f9cfbf7737f))
+
+- Narrow Resolver.format to LinkedDataFormat
+  ([`7c2f6f5`](https://github.com/OO-LD/oold-python/commit/7c2f6f5215874842cb37fc7803859eafc37f32e2))
+
+### Testing
+
+- Cover the three bugs the ty upgrade surfaced
+  ([`77fdd6d`](https://github.com/OO-LD/oold-python/commit/77fdd6da31b6441ccbe5b5f7c02d511809fcc26e))
+
+
 ## v2.4.0 (2026-11-29)
 
 

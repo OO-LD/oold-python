@@ -372,7 +372,7 @@ source = ["src"]
 # an MRO over a union base; the pattern is correct at runtime and is the whole
 # point of these files. ty 0.0.107 exits 1 on warnings, so a tolerated warning
 # is no longer an option - it is silenced where it is deliberate.
-include = ["tests/test_compat_parity*.py", "examples/check_binding_features.py"]
+include = ["tests/test_compat_parity*.py", "tests/test_query_paths.py", "examples/check_binding_features.py"]
 
 [tool.ty.overrides.rules]
 unsupported-base = "ignore"

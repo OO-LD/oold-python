@@ -31,7 +31,7 @@ from oold.backend.interface import (
     get_backend,
     get_resolver,
 )
-from oold.model._paths import reject_nested_path
+from oold.model._paths import NestedReadOnlyField, nested_default, nested_field
 from oold.static import (
     GenericLinkedBaseModel,
     export_jsonld,
@@ -102,8 +102,14 @@ class FieldProxy:
         return bool(d)
 
     def __getattr__(self, name):
-        reject_nested_path(object.__getattribute__(self, "parent"), object.__getattribute__(self, "name"), name)
         d = object.__getattribute__(self, "_default")
+        parent_name = object.__getattribute__(self, "name")
+        nested = nested_field(object.__getattribute__(self, "parent"), parent_name, name)
+        if nested is not None:
+            has_default = d is not None and d is not ...
+            default = nested_default(d, has_default, name, nested)
+            has_nested = default is not None and default is not ...
+            return NestedReadOnlyField(f"{parent_name}.{name}", default, has_nested, nested)
         if d is not None and d is not ...:
             return getattr(d, name)
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")

@@ -319,3 +319,16 @@ def test_required_false_constructs_unset_in_both_bindings():
 
         m = M(id=f"ex:{tag}")  # must construct unset in both bindings
         assert m.get_iri_ref("loose") is None
+
+
+def test_legacy_model_validate_returns_the_model_for_a_dict():
+    """The dict branch called super().model_validate and fell off the end, so
+    the legacy binding answered None for every dict payload."""
+
+    class M(LegacyLinkedBaseModel):
+        id: str
+        type: str | None = "ex:SMV"
+
+    m = M.model_validate({"id": "ex:mv"})
+    assert isinstance(m, M)
+    assert m.id == "ex:mv"

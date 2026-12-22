@@ -10,7 +10,7 @@ from pydantic.v1 import BaseModel as BaseModelV1
 
 from oold.backend.interface import Condition
 from oold.model._descriptor import Link, LinkedBaseModel, OoldField
-from oold.model.v1 import LinkedBaseModel as LinkedBaseModelV1
+from oold.model.v1._descriptor import LinkedBaseModel as LinkedBaseModelV1
 
 
 class Geo(BaseModel):
@@ -137,8 +137,10 @@ def test_the_legacy_binding_names_the_descriptor_binding():
         address: Address | None = None
 
     assert LegacyPerson.label.upper() == "ABC"  # not a path: still forwards to the default
+    # a nested read forwards to the default; only building a query refuses
+    assert not LegacyPerson.address.city
     with pytest.raises(NotImplementedError, match="descriptor binding"):
-        LegacyPerson.address.city  # noqa: B018
+        LegacyPerson.address.city == "Berlin"  # noqa: B015
 
 
 def test_the_legacy_v1_binding_names_the_descriptor_binding():
@@ -150,8 +152,10 @@ def test_the_legacy_v1_binding_names_the_descriptor_binding():
         address: AddressV1 | None = None
 
     assert LegacyPersonV1.label.upper() == "ABC"  # not a path: still forwards to the default
+    # a nested read forwards to the default; only building a query refuses
+    assert not LegacyPersonV1.address.city
     with pytest.raises(NotImplementedError, match="descriptor binding"):
-        LegacyPersonV1.address.city  # noqa: B018
+        LegacyPersonV1.address.city == "Berlin"  # noqa: B015
 
 
 def test_paths_helpers_tolerate_a_missing_field_and_an_unhashable_annotation():
@@ -166,3 +170,37 @@ def test_paths_helpers_tolerate_a_missing_field_and_an_unhashable_annotation():
     assert embedded_model(None) is None
     assert is_model_container(None) is False
     assert embedded_model(FieldWithUnhashableAnnotation()) is None
+
+
+class Timeouts(BaseModel):
+    seconds: int = 30
+
+
+@pytest.mark.parametrize("binding", ["descriptor", "legacy"])
+def test_a_nested_read_sees_the_parent_default_and_comparison_builds_or_refuses(binding):
+    """Option B: a nested class-level access behaves like a top-level one.
+
+    Attribute reads and truthiness forward to the default seen through the
+    parent's default instance; == builds a query on the descriptor binding and
+    refuses on the legacy one, which cannot build nested paths.
+    """
+    if binding == "descriptor":
+        from oold.model._descriptor import LinkedBaseModel as Base
+    else:
+        from oold.model import _LinkedBaseModelLegacy as Base
+
+    class Svc(Base):
+        id: str
+        plain: Timeouts = Timeouts()
+        tuned: Timeouts = Timeouts(seconds=60)
+        absent: Timeouts | None = None
+
+    assert Svc.plain.seconds.bit_length() == 5
+    assert Svc.tuned.seconds.real == 60  # the parent's default instance wins
+    assert Svc.absent.seconds.real == 30  # no parent default: the nested class default
+    assert bool(Svc.tuned.seconds)
+    if binding == "descriptor":
+        _assert_condition(Svc.tuned.seconds == 60, "tuned.seconds", "eq", 60)
+    else:
+        with pytest.raises(NotImplementedError, match="descriptor binding"):
+            Svc.tuned.seconds == 60  # noqa: B015

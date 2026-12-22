@@ -81,7 +81,9 @@ class Query(BaseModel):
 class Condition(BaseModel):
     field: str
     operator: ComparisonOperator | None = None
-    value: str | int | float | None = None
+    # bool first: pydantic would otherwise coerce True to the int 1, and in JSON
+    # and SPARQL 1 is not true, so a bool field could never match
+    value: bool | str | int | float | None = None
 
     # override the == operator
     def __eq__(self, other):

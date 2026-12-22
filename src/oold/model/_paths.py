@@ -68,12 +68,66 @@ def is_model_container(field: Any) -> bool:
     return False
 
 
-def reject_nested_path(parent: type, name: str, item: str) -> None:
-    """Raise if ``Parent.name.item`` is a nested path, which only the descriptor binding builds."""
+def nested_field(parent: type, name: str, item: str) -> Any:
+    """The field behind ``Parent.name.item`` when ``name`` embeds a model that has ``item``."""
     model = embedded_model((model_fields(parent) or {}).get(name))
     fields = model_fields(model) if model is not None else None
-    if fields and item in fields:
+    return fields.get(item) if fields else None
+
+
+def nested_default(parent_default: Any, has_default: bool, item: str, field: Any) -> Any:
+    """The default seen through ``Parent.name.item``.
+
+    The parent's default instance wins over the nested class's own field
+    default: with ``cfg: Cfg = Cfg(timeout=60)``, ``Svc.cfg.timeout`` is 60, not
+    whatever ``Cfg.timeout`` defaults to.
+    """
+    if has_default and hasattr(parent_default, item):
+        return getattr(parent_default, item)
+    return getattr(field, "default", None)
+
+
+class NestedReadOnlyField:
+    """``Parent.name.item`` under a legacy binding.
+
+    Reads forward to the default, as a top-level proxy does. Comparisons raise:
+    only the descriptor binding builds nested query paths, and answering a plain
+    bool instead would turn ``Model[Model.a.b == x]`` into ``Model[True]``.
+    """
+
+    __slots__ = ("_default", "_field", "_has_default", "_path")
+
+    def __init__(self, path: str, default: Any, has_default: bool, field: Any = None):
+        object.__setattr__(self, "_path", path)
+        object.__setattr__(self, "_field", field)
+        object.__setattr__(self, "_default", default)
+        object.__setattr__(self, "_has_default", has_default)
+
+    def _refuse(self, other: Any) -> Any:
         raise NotImplementedError(
-            f"Nested field paths ({name}.{item}) need the descriptor binding, which is the default. "
-            "OOLD_DESCRIPTOR_BINDING=0 selects the legacy binding."
+            f"Nested field paths ({object.__getattribute__(self, '_path')}) need the descriptor binding, "
+            "which is the default. OOLD_DESCRIPTOR_BINDING=0 selects the legacy binding."
         )
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _refuse  # type: ignore[assignment]
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def __bool__(self) -> bool:
+        return (
+            bool(object.__getattribute__(self, "_default")) if object.__getattribute__(self, "_has_default") else False
+        )
+
+    def __getattr__(self, item: str) -> Any:
+        # chain deeper, so Model.a.b.c == x still refuses with the clear message
+        model = embedded_model(object.__getattribute__(self, "_field"))
+        fields = model_fields(model) if model is not None else None
+        if fields and item in fields:
+            parent = object.__getattribute__(self, "_default")
+            default = nested_default(parent, object.__getattribute__(self, "_has_default"), item, fields[item])
+            path = f"{object.__getattribute__(self, '_path')}.{item}"
+            return NestedReadOnlyField(path, default, default is not None, fields[item])
+        if object.__getattribute__(self, "_has_default"):
+            return getattr(object.__getattribute__(self, "_default"), item)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {item!r}")

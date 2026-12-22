@@ -74,7 +74,7 @@ from oold.backend.interface import (
     get_resolver,
 )
 from oold.model._compat import LinkedApiMixin
-from oold.model._paths import embedded_model, is_model_container, model_fields
+from oold.model._paths import embedded_model, is_model_container, model_fields, nested_default
 from oold.model._ref import Ref, _construct
 
 T = TypeVar("T")
@@ -547,7 +547,11 @@ def _child_proxy(proxy: FieldProxy, item: str) -> FieldProxy | None:
     if not fields or item not in fields:
         return None
     path = object.__getattribute__(proxy, "name")
-    return FieldProxy(f"{path}.{item}", getattr(fields[item], "default", None), fields[item])
+    # The child carries the value seen through the parent's default, so attribute
+    # reads and truthiness behave as on a top-level proxy while == builds a query.
+    parent_default = object.__getattribute__(proxy, "default")
+    default = nested_default(parent_default, _has_default(parent_default), item, fields[item])
+    return FieldProxy(f"{path}.{item}", default, fields[item])
 
 
 class LinkedBaseModelMetaClass(ModelMetaclass):

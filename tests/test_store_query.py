@@ -10,7 +10,10 @@ from pydantic import BaseModel
 
 from oold.backend.document_store import SimpleDictDocumentStore
 from oold.backend.interface import ComparisonOperator, Condition, QueryParam
-from oold.model import LinkedBaseModel
+
+# The descriptor binding directly: nested paths are built only there, and the
+# binding-dependent name would make these fail under OOLD_DESCRIPTOR_BINDING=0.
+from oold.model._descriptor import LinkedBaseModel
 
 
 class Geo(BaseModel):
@@ -27,6 +30,7 @@ class Person(LinkedBaseModel):
     type: str | None = "qstore:Person"
     name: str | None = None
     age: int | None = None
+    active: bool | None = None
     tags: list[str] | None = None
     address: Address | None = None
 
@@ -37,6 +41,7 @@ DOCS = {
         "type": "qstore:Person",
         "name": "Ada",
         "age": 36,
+        "active": True,
         "tags": ["a", "b"],
         "address": {"city": "Berlin", "geo": {"lat": 52.5}},
     },
@@ -45,6 +50,7 @@ DOCS = {
         "type": "qstore:Person",
         "name": "Bob",
         "age": 41,
+        "active": False,
         "address": {"city": "Paris", "geo": {"lat": 48.9}},
     },
     "ex:cy": {"id": "ex:cy", "type": "qstore:Person", "name": "Cy", "age": 29},
@@ -83,8 +89,24 @@ def _matches(store, condition) -> set[str]:
         (lambda: Person.name == "Nobody", set()),
         # a list is not equal to one of its items
         (lambda: Person.tags == "a", set()),
+        # a bool must stay a bool: coerced to 1, it never matches JSON true
+        (lambda: Person.active == True, {"ex:ada"}),  # noqa: E712
+        (lambda: Person.active == False, {"ex:bob"}),  # noqa: E712
     ],
-    ids=["eq", "ne", "lt", "le", "gt", "ge", "and", "or", "no-match", "list-is-not-its-item"],
+    ids=[
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "and",
+        "or",
+        "no-match",
+        "list-is-not-its-item",
+        "bool-true",
+        "bool-false",
+    ],
 )
 def test_top_level_conditions(query_store, build, expected):
     assert _matches(query_store, build()) == expected
@@ -137,3 +159,8 @@ def test_a_document_that_is_none_never_matches():
     store.store_json_dicts({"ex:gone": None})
 
     assert store._query(Condition(field="name", operator=ComparisonOperator.EQ, value="x")) == set()
+
+
+def test_a_condition_keeps_a_bool_a_bool():
+    """Every backend renders the value by its Python type; True must not arrive as 1."""
+    assert Condition(field="active", operator=ComparisonOperator.EQ, value=True).value is True

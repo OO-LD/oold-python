@@ -1,6 +1,7 @@
 """Utilities for working different enviroments like IPython/Jupyter notebooks."""
 
 import ast
+import importlib
 import inspect
 import sys
 from collections.abc import Callable
@@ -24,7 +25,9 @@ def is_running_in_pyodide() -> bool:
 
 def get_ipython_source() -> str:
     """Get the source code of the running notebook."""
-    from IPython import get_ipython  # ty: ignore[import-not-found]  # optional, only present in IPython/Jupyter
+    # Imported by name: IPython is optional, and a static import made the type
+    # check depend on whether it happened to be installed.
+    get_ipython = importlib.import_module("IPython").get_ipython
 
     shell = get_ipython()
     if shell is None:

@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 
@@ -154,7 +154,7 @@ class CallCount:
 
 
 @contextmanager
-def count_calls(targets: Sequence[tuple[type, str]]) -> Iterator[CallCount]:
+def count_calls(targets: Sequence[tuple[type, str]]) -> Generator[CallCount]:
     """Count calls to ``owner.name`` for each target while the block runs, then restore them."""
     counter = CallCount()
     originals = [(owner, name, getattr(owner, name)) for owner, name in targets]

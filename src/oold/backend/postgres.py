@@ -31,6 +31,8 @@ _COMPARISONS = {
 
 
 def _json_type(value: Any) -> str:
+    if isinstance(value, bool):  # before the number test: bool is an int subclass
+        return "boolean"
     return "string" if isinstance(value, str) else "null" if value is None else "number"
 
 

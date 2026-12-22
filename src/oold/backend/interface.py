@@ -56,6 +56,14 @@ class ResolveResult(BaseModel):
     nodes: dict[str, None | GenericLinkedBaseModel]
 
 
+def field_path(field: str) -> list[str]:
+    """Split a condition field into path segments: ``"address.city"`` -> ``["address", "city"]``."""
+    segments = field.split(".")
+    if not all(segments):
+        raise ValueError(f"Invalid field path {field!r}: empty segment")
+    return segments
+
+
 class Query(BaseModel):
     op1: Union["Query", "Condition"]
     operator: str
@@ -65,11 +73,17 @@ class Query(BaseModel):
     def __and__(self, other):
         return Query(op1=self, operator="and", op2=other)
 
+    # override the | operator
+    def __or__(self, other):
+        return Query(op1=self, operator="or", op2=other)
+
 
 class Condition(BaseModel):
     field: str
     operator: ComparisonOperator | None = None
-    value: str | int | float | None = None
+    # bool first: pydantic would otherwise coerce True to the int 1, and in JSON
+    # and SPARQL 1 is not true, so a bool field could never match
+    value: bool | str | int | float | None = None
 
     # override the == operator
     def __eq__(self, other):
@@ -80,6 +94,10 @@ class Condition(BaseModel):
     # override the & operator
     def __and__(self, other):
         return Query(op1=self, operator="and", op2=other)
+
+    # override the | operator
+    def __or__(self, other):
+        return Query(op1=self, operator="or", op2=other)
 
 
 class QueryParam(BaseModel):
@@ -102,16 +120,17 @@ class Resolver(BaseModel):
     def resolve_iris(self, iris: list[str]) -> dict[str, dict]:
         pass
 
-    def resolve(self, request: ResolveParam):
-        # print("RESOLVE", request)
-
-        model_cls = request.model_cls
-        if model_cls is None:
-            model_cls = self.model_cls
+    def _model_cls_for(self, model_cls: type[GenericLinkedBaseModel] | None) -> type[GenericLinkedBaseModel]:
+        model_cls = model_cls or self.model_cls
         if model_cls is None:
             raise ValueError("No model_cls provided in request or resolver")
+        return model_cls
 
-        jsonld_dicts = self.resolve_iris(request.iris)
+    def resolve(self, request: ResolveParam):
+        model_cls = self._model_cls_for(request.model_cls)
+        return self._to_nodes(self.resolve_iris(request.iris), model_cls)
+
+    def _to_nodes(self, jsonld_dicts: dict[str, dict], model_cls: type[GenericLinkedBaseModel]) -> "ResolveResult":
         nodes = {}
         for iri, jsonld_dict in jsonld_dicts.items():
             if jsonld_dict is None:

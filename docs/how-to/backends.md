@@ -130,7 +130,10 @@ store.close()  # the connection stays open until you close it
 ```
 
 - Entities live in table `entities` (`id TEXT PRIMARY KEY, data JSONB`), created on first use. Pass `table="..."` to use another name (letters, digits and underscores, up to 63 characters).
+- An existing table needs only `SELECT`, `INSERT` and `UPDATE` for the connecting role; `CREATE` on the schema is needed only to create it.
 - Storing an IRI again overwrites its row, and a batch is written in one transaction.
+- `connect_timeout` defaults to 10 seconds; a `connect_timeout` in the DSN takes precedence. A connection dropped by the server is reopened on the next call.
+- JSONB cannot hold a NUL character (`\u0000`) in a string, nor `NaN` or `Infinity`. A batch containing one is rejected as a whole; the in-memory and SQLite stores accept them.
 - Querying with `Model[Model.field == value]` is not supported yet.
 
 ---

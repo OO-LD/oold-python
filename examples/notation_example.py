@@ -5,10 +5,12 @@ point. Covers the notations discussed in oold-python#107:
 
 1. ``OoldField()`` with no arguments - the link target is inferred from the
    annotation, so the schema IRI is not repeated in Python.
-2. ``Link[T]`` / ``LinkList[T]`` as the whole annotation. A link has two types -
+2. ``Link[T]`` / ``LinkList[T]`` as the annotation. A link has two types -
    you read a resolved object, you may write that object *or* a reference to it -
    and these carry both, so a type checker accepts an IRI on construction and
-   still narrows the read to the target type.
+   still narrows the read to the target type. Requiredness follows the
+   annotation as for any pydantic field: bare is required, ``| None = None``
+   is optional.
 3. **Union arms** mixing a literal, an inline object and a reference.
 
 Run it:

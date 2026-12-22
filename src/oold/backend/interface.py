@@ -94,7 +94,9 @@ class LinkedDataFormat(str, Enum):
 
 class Resolver(BaseModel):
     model_cls: type[GenericLinkedBaseModel] | None = None
-    format: LinkedDataFormat | None = LinkedDataFormat.JSON_LD
+    # Never None: both read sites raise on any value but the two formats, so an
+    # optional type only made every narrower subclass default an invalid override.
+    format: LinkedDataFormat = LinkedDataFormat.JSON_LD
 
     @abstractmethod
     def resolve_iris(self, iris: list[str]) -> dict[str, dict]:

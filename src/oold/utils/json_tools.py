@@ -357,7 +357,10 @@ def aggregate_generated_schemas(
                 if "allOf" not in schema:
                     schema["allOf"] = []
                 # check if any allOf already points to the generated schema
-                exists = any(allOf["$ref"] == gen_def_pointer for allOf in schema["allOf"])
+                # an allOf entry can be an inline schema without a $ref
+                exists = any(
+                    isinstance(entry, dict) and entry.get("$ref") == gen_def_pointer for entry in schema["allOf"]
+                )
                 if not exists:
                     schema["allOf"].append({"$ref": gen_def_pointer})
                 if "title" in generated_schema:

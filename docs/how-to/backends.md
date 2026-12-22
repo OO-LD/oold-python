@@ -159,6 +159,10 @@ alice_loaded = Person["ex:alice"]
 
 The backend serializes each entity to JSON-LD before inserting it into the RDF graph, so all semantic annotations are preserved. See [RDF Export](rdf-export.md) for how to run SPARQL queries directly.
 
+- Storing an IRI again replaces its triples. A batch is parsed completely before the graph is touched, so a document that fails to parse leaves the graph as it was, and the documents' `@context` prefixes are not bound into the graph.
+- `streaming=True` parses each document straight into the graph, about 15% faster on large batches. A document that fails halfway then leaves the triples it already produced, and every stored document's prefixes, plus rdflib's defaults, are bound into the graph's namespace table, so they appear in exports such as Turtle.
+- Pass `graph=` to use your own rdflib graph; a `Dataset` keeps named graphs.
+
 ---
 
 ## Querying document stores

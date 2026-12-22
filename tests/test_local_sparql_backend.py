@@ -112,3 +112,67 @@ def test_store_through_the_backend_interface_deletes_on_none():
     backend = _backend(_doc("a"))
     backend.store(StoreParam(nodes={EX + "a": None}))
     assert len(backend.graph) == 0
+
+
+_HALF_VALID = {
+    "@graph": [
+        {"@id": EX + "a", str(NAME): "new"},
+        # an invalid literal: the JSON-LD parser raises on this node, after the first
+        {"@id": EX + "b", str(NAME): {"@value": "x", "@type": 5}},
+    ]
+}
+
+
+def test_a_batch_that_fails_to_parse_leaves_the_graph_untouched():
+    """Staged (the default): every document is parsed before anything is written."""
+    backend = _backend(_doc("a", label="old"))
+    with pytest.raises(TypeError):
+        backend.store_jsonld_dicts({EX + "c": _doc("c"), EX + "a": _HALF_VALID})
+    assert set(backend.graph.objects(URIRef(EX + "a"), NAME)) == {Literal("old")}
+    assert not set(backend.graph.subjects(NAME, Literal("c")))
+
+
+def test_streaming_trades_atomicity_for_speed():
+    """The documented cost of streaming=True: a half-parsed document stays half-written."""
+    backend = LocalSparqlBackend(streaming=True)
+    backend.store_jsonld_dicts({EX + "a": _doc("a", label="old")})
+    with pytest.raises(TypeError):
+        backend.store_jsonld_dicts({EX + "a": _HALF_VALID})
+    assert set(backend.graph.objects(URIRef(EX + "a"), NAME)) == {Literal("new")}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["staged", "streaming"])
+def test_document_prefixes_reach_the_namespace_table_only_when_streaming(streaming):
+    backend = LocalSparqlBackend(graph=Graph(bind_namespaces="none"), streaming=streaming)
+    doc = {"@context": {"zz": "https://zz.example/"}, "@id": EX + "c", "zz:name": "c"}
+    backend.store_jsonld_dicts({EX + "c": doc})
+    assert ("zz" in {prefix for prefix, _ in backend.graph.namespaces()}) is streaming
+
+
+def test_one_document_carrying_another_subjects_triples_keeps_the_replace_order():
+    """Applied in order, so b's own document replaces what a's document said about b."""
+    staged = _backend()
+    streamed = LocalSparqlBackend(streaming=True)
+    batch = {
+        EX + "a": {"@id": EX + "a", str(KNOWS): {"@id": EX + "b", str(NAME): "from-a"}},
+        EX + "b": _doc("b", label="own"),
+    }
+    for backend in (staged, streamed):
+        backend.store_jsonld_dicts(batch)
+    assert set(staged.graph.objects(URIRef(EX + "b"), NAME)) == {Literal("own")}
+    assert isomorphic(staged.graph, streamed.graph)
+
+
+@pytest.mark.filterwarnings("ignore:ConjunctiveGraph is deprecated:DeprecationWarning")
+@pytest.mark.parametrize("kind", ["Dataset", "ConjunctiveGraph"])
+def test_a_named_graph_survives_staging_like_streaming(kind):
+    import rdflib
+
+    doc = {"@id": EX + "g", "@graph": [{"@id": EX + "n", str(NAME): "named"}]}
+    quads = []
+    for streaming in (False, True):
+        graph = getattr(rdflib, kind)()
+        LocalSparqlBackend(graph=graph, streaming=streaming).store_jsonld_dicts({EX + "g": doc})
+        quads.append({(s, p, o, getattr(c, "identifier", c)) for s, p, o, c in graph.quads((None, None, None, None))})
+    assert quads[0] == quads[1]
+    assert any(o == Literal("named") for _, _, o, _ in quads[0])

@@ -23,6 +23,7 @@ def test_verify_fails_when_nothing_ran(scenario):
         SCENARIOS[scenario](200).verify()
 
 
+@pytest.mark.perf
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_scenario_runs_in_a_subprocess_at_1k(scenario):
     result = run_scenario(scenario, SMOKE_TRIPLES)
@@ -34,17 +35,20 @@ def test_scenario_runs_in_a_subprocess_at_1k(scenario):
     assert result.throughput > 0
 
 
+@pytest.mark.perf
 def test_traced_pass_reports_the_heap_peak():
     result = run_scenario("export", 200, trace_heap=True)
     assert result.traced
     assert result.heap_peak_bytes > 0
 
 
+@pytest.mark.perf
 def test_a_failing_scenario_surfaces_its_error():
     with pytest.raises(RuntimeError, match="failed"):
         run_scenario("export", 5)
 
 
+@pytest.mark.perf
 def test_collect_writes_one_entry_per_scenario_and_size(tmp_path):
     collected = collect([200], ["export", "store"])
     path = tmp_path / "result.json"
@@ -63,7 +67,19 @@ def test_worker_profile_prints_the_hot_functions(capsys):
 
 @pytest.mark.parametrize("scenario", ["store", "import"])
 def test_local_store_and_import_make_no_sparql_calls(scenario):
-    assert run_scenario(scenario, 200).extra["sparql_calls"] == 0
+    """The regression guard for the quadratic import, and no timing in it.
+
+    In-process on purpose, so it stays in the default suite: issuing a SPARQL
+    query per IRI is what made the import quadratic.
+    """
+    from rdflib import Graph
+
+    from .harness import count_calls
+
+    prepared = SCENARIOS[scenario](200)
+    with count_calls([(Graph, "query"), (Graph, "update")]) as sparql:
+        prepared.run()
+    assert sparql.count == 0
 
 
 def test_a_sparql_query_is_counted():
@@ -76,11 +92,13 @@ def test_a_sparql_query_is_counted():
     assert counter.count == 1
 
 
+@pytest.mark.perf
 @pytest.mark.parametrize("scenario", ["export", "rdflib_serialize"])
 def test_scenarios_with_an_output_report_its_size(scenario):
     assert run_scenario(scenario, 200).extra["output_bytes"] > 0
 
 
+@pytest.mark.perf
 @pytest.mark.parametrize("scenario", ["store", "import", "rdflib_parse"])
 def test_scenarios_without_an_output_report_no_size(scenario):
     assert "output_bytes" not in run_scenario(scenario, 200).extra

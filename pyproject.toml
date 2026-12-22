@@ -230,6 +230,8 @@ markers = [
     "postgres: runs against a live PostgreSQL server",
     # Slow scaling checks over the RDF scenarios; they skip unless selected with `-m scaling`.
     "scaling: slow checks of how the RDF scenarios scale",
+    # Worker-subprocess checks of the RDF benchmark harness; they skip unless selected with `-m perf`.
+    "perf: subprocess checks of the RDF benchmark harness",
 ]
 
 [tool.deptry]

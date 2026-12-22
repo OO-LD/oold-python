@@ -1,15 +1,29 @@
 name: Benchmark RDF
 
-# Triggers like the main workflow. The tests in tests/perf already run a 1k smoke there; this
-# job runs the sizes up to 10k. 100k is left out of CI (run it locally with make benchmark-rdf, or
-# pass it in the sizes input). Each run is capped at 120 s, and a size predicted to exceed that
+# Runs when the backend, the RDF export or the harness change. It runs the subprocess checks of
+# the harness, which the main workflow skips, then the sizes up to 10k. 100k is left out of CI
+# (run it locally with make benchmark-rdf, or pass it in the sizes input). Each run is capped at 120 s, and a size predicted to exceed that
 # is skipped, so slow scenarios stay cheap.
 on:
   push:
     branches:
       - main
+    paths:
+      - "src/oold/backend/**"
+      - "src/oold/static.py"
+      - "tests/perf/**"
+      - ".github/workflows/benchmark-rdf.yml"
+      - "pyproject.toml"
+      - "uv.lock"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "src/oold/backend/**"
+      - "src/oold/static.py"
+      - "tests/perf/**"
+      - ".github/workflows/benchmark-rdf.yml"
+      - "pyproject.toml"
+      - "uv.lock"
   workflow_dispatch:
     inputs:
       sizes:
@@ -29,6 +43,11 @@ jobs:
         uses: ./.github/actions/setup-python-env
         with:
           python-version: "3.12"
+
+      - name: Check the benchmark harness
+        # The subprocess checks are opt-in, so the main OS/Python matrix does not
+        # pay for them; this is where they run.
+        run: uv run python -m pytest tests/perf -m perf --no-cov -q
 
       - name: Run the RDF benchmark
         env:

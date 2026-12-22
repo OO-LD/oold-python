@@ -87,7 +87,7 @@ Persists entities in a SQLite database. Drop-in replacement for `SimpleDictDocum
 ```python
 from oold.backend.document_store import SqliteDocumentStore
 
-store = SqliteDocumentStore(file_path="./data/entities.db")
+store = SqliteDocumentStore(db_path="./data/entities.db")  # or ":memory:"
 
 set_resolver(SetResolverParam(iri="ex", resolver=store))
 set_backend(SetBackendParam(iri="ex", backend=store))
@@ -96,6 +96,45 @@ set_backend(SetBackendParam(iri="ex", backend=store))
 store.store(StoreParam(nodes={"ex:alice": alice}))
 alice = Person["ex:alice"]
 ```
+
+---
+
+## PostgresDocumentStore
+
+Persists entities as JSONB rows in PostgreSQL, one row per IRI. It needs the `postgres` extra:
+
+=== "uv (recommended)"
+
+    ```bash
+    uv add "oold[postgres]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "oold[postgres]"
+    ```
+
+```python
+from oold.backend.postgres import PostgresDocumentStore
+
+store = PostgresDocumentStore(dsn="postgresql://user:password@localhost:5432/mydb")
+
+set_resolver(SetResolverParam(iri="ex", resolver=store))
+set_backend(SetBackendParam(iri="ex", backend=store))
+
+store.store(StoreParam(nodes={"ex:alice": alice}))
+alice = Person["ex:alice"]
+
+store.close()  # the connection stays open until you close it
+```
+
+- Entities live in table `entities` (`id TEXT PRIMARY KEY, data JSONB`), created on first use. Pass `table="..."` to use another name (letters, digits and underscores, up to 63 characters).
+- An existing table needs only `SELECT`, `INSERT` and `UPDATE` for the connecting role; `CREATE` on the schema is needed only to create it.
+- Storing an IRI again overwrites its row, and a batch is written in one transaction.
+- `connect_timeout` defaults to 10 seconds; a `connect_timeout` in the DSN takes precedence. A connection dropped by the server is reopened on the next call.
+- JSONB cannot hold a NUL character (`\u0000`) in a string, nor `NaN` or `Infinity`. A batch containing one is rejected as a whole; the in-memory and SQLite stores accept them.
+- Querying with `Model[Model.field == value]` is not supported yet.
 
 ---
 
@@ -153,7 +192,7 @@ Register different backends for different IRI prefixes:
 
 ```python
 local_store  = SimpleDictDocumentStore()
-remote_store = SqliteDocumentStore(file_path="remote.db")
+remote_store = SqliteDocumentStore(db_path="remote.db")
 
 set_resolver(SetResolverParam(iri="local",  resolver=local_store))
 set_resolver(SetResolverParam(iri="remote", resolver=remote_store))

@@ -130,9 +130,12 @@ store.close()  # the connection stays open until you close it
 ```
 
 - Entities live in table `entities` (`id TEXT PRIMARY KEY, data JSONB`), created on first use. Pass `table="..."` to use another name (letters, digits and underscores, up to 58 characters).
+- An existing table and index need only `SELECT`, `INSERT` and `UPDATE` for the connecting role; creating them needs `CREATE` on the schema and, for the index, ownership of the table.
 - Storing an IRI again overwrites its row, and a batch is written in one transaction.
 - `index=True` (the default) adds a GIN index on `data` that serves equality conditions. Pass `index=False` to skip it.
 - `query_limit=100` caps the rows a query returns. The default is no limit.
+- `connect_timeout` defaults to 10 seconds; a `connect_timeout` in the DSN takes precedence. A connection dropped by the server is reopened on the next call.
+- JSONB cannot hold a NUL character (`\u0000`) in a string, nor `NaN` or `Infinity`. A batch containing one is rejected as a whole; the in-memory and SQLite stores accept them.
 - Querying works as described in [Querying document stores](#querying-document-stores).
 
 ---

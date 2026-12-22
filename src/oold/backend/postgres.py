@@ -1,11 +1,13 @@
 try:
     import psycopg
-    from psycopg import sql
+    from psycopg import errors, sql
     from psycopg.types.json import Jsonb
 except ImportError as exc:
     raise ImportError("PostgresDocumentStore needs psycopg, install it with: pip install 'oold[postgres]'") from exc
 
-from typing import Any
+import contextlib
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from pydantic import Field
 
@@ -67,6 +69,9 @@ def _where(node: Query | Condition) -> tuple[str, list[Any]]:
     )
 
 
+_T = TypeVar("_T")
+
+
 class PostgresDocumentStore(Backend):
     """Persist entities as JSONB rows in PostgreSQL, one row per IRI.
 
@@ -79,24 +84,70 @@ class PostgresDocumentStore(Backend):
     format: LinkedDataFormat = LinkedDataFormat.JSON
     index: bool = True
     query_limit: int | None = Field(default=None, gt=0)
+    connect_timeout: int | None = 10
+    """Seconds to wait for a connection. psycopg's own default retries for minutes
+    per resolved address, so an unreachable server blocked construction for over
+    four minutes on Windows. Ignored when the DSN sets ``connect_timeout``."""
     _conn: psycopg.Connection | None = None
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self._ensure_schema()
+
+    def _exists(self, conn: psycopg.Connection, name: str) -> bool:
+        quoted = sql.Identifier(name).as_string(conn)
+        return conn.execute("SELECT to_regclass(%s)", (quoted,)).fetchone()[0] is not None
+
+    def _ensure_schema(self) -> None:
+        """Create the table and index unless they already exist.
+
+        Checked first, because both CREATE statements need privileges even when
+        the object is there - CREATE on the schema for the table, ownership of
+        the table for the index - which a role granted only DML on an existing
+        table lacks. Since PostgreSQL 15 non-owners lack CREATE on ``public`` by
+        default.
+
+        Two processes may create an object at once: IF NOT EXISTS does not
+        serialise concurrent creation, and the loser fails on the catalog's
+        unique index. The object exists then, which is all this asked for.
+        """
+        conn = self._connection()
         table = sql.Identifier(self.table)
-        with self._connection().cursor() as cur:
-            cur.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} (id TEXT PRIMARY KEY, data JSONB)").format(table))
-            if self.index:
-                cur.execute(
+        if not self._exists(conn, self.table):
+            with contextlib.suppress(errors.DuplicateTable, errors.UniqueViolation):
+                conn.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} (id TEXT PRIMARY KEY, data JSONB)").format(table))
+        index = f"{self.table}_gin"
+        if self.index and not self._exists(conn, index):
+            with contextlib.suppress(errors.DuplicateTable, errors.UniqueViolation):
+                conn.execute(
                     sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} USING GIN (data jsonb_path_ops)").format(
-                        sql.Identifier(f"{self.table}_gin"), table
+                        sql.Identifier(index), table
                     )
                 )
 
     def _connection(self) -> psycopg.Connection:
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self.dsn, autocommit=True)
+            kwargs: dict[str, Any] = {"autocommit": True}
+            if self.connect_timeout is not None and "connect_timeout" not in self.dsn:
+                kwargs["connect_timeout"] = self.connect_timeout
+            self._conn = psycopg.connect(self.dsn, **kwargs)
         return self._conn
+
+    def _run(self, operation: Callable[[psycopg.Connection], _T]) -> _T:
+        """Run ``operation``, reconnecting once if the connection turns out dead.
+
+        psycopg only marks a connection broken after a call has failed on it, so
+        after a server restart or an idle timeout the first call would otherwise
+        raise. Retrying is safe: reads have no effect, and writes are an upsert
+        in one transaction, which either did not commit or commits the same rows.
+        """
+        try:
+            return operation(self._connection())
+        except psycopg.OperationalError:
+            if self._conn is None or not self._conn.broken:
+                raise  # a statement error, not a dead connection
+            self.close()
+            return operation(self._connection())
 
     def close(self):
         """Close the connection if it is open."""
@@ -104,19 +155,32 @@ class PostgresDocumentStore(Backend):
             self._conn.close()
             self._conn = None
 
+    def _fetch(self, statement: sql.Composable, params: Any) -> dict[str, dict]:
+        def read(conn: psycopg.Connection) -> dict[str, dict]:
+            with conn.cursor() as cur:
+                cur.execute(statement, params)
+                return dict(cur.fetchall())
+
+        return self._run(read)
+
     def resolve_iris(self, iris: list[str]) -> dict[str, dict]:
         query = sql.SQL("SELECT id, data FROM {} WHERE id = ANY(%s::text[])").format(sql.Identifier(self.table))
-        with self._connection().cursor() as cur:
-            cur.execute(query, (iris,))
-            return dict(cur.fetchall())
+        rows = self._fetch(query, (iris,))
+        # request order, as the in-memory store answers; the heap order of the
+        # rows is arbitrary
+        return {iri: rows[iri] for iri in iris if iri in rows}
 
     def store_json_dicts(self, json_dicts: dict[str, dict]) -> StoreResult:
         query = sql.SQL(
             "INSERT INTO {} (id, data) VALUES (%s, %s) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
         ).format(sql.Identifier(self.table))
-        conn = self._connection()
-        with conn.transaction(), conn.cursor() as cur:
-            cur.executemany(query, [(iri, Jsonb(d)) for iri, d in json_dicts.items()])
+        params = [(iri, Jsonb(d)) for iri, d in json_dicts.items()]
+
+        def write(conn: psycopg.Connection) -> None:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.executemany(query, params)
+
+        self._run(write)
         return StoreResult(success=True)
 
     def _select(self, query: Query | Condition) -> tuple[sql.Composable, list[Any]]:
@@ -131,6 +195,4 @@ class PostgresDocumentStore(Backend):
     def query(self, param: QueryParam) -> ResolveResult:
         model_cls = self._model_cls_for(param.model_cls)
         statement, params = self._select(param.query)
-        with self._connection().cursor() as cur:
-            cur.execute(statement, params)
-            return self._to_nodes(dict(cur.fetchall()), model_cls)
+        return self._to_nodes(self._fetch(statement, params), model_cls)

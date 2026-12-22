@@ -221,3 +221,96 @@ def test_the_longest_table_name_still_fits_its_index_name(make_postgres_store):
     store = make_postgres_store(table="t" * 58)
 
     assert f"{'t' * 58}_gin" in _index_names(store)
+
+
+class _Stop(Exception):
+    pass
+
+
+def _captured_connect_kwargs(monkeypatch, dsn: str) -> dict:
+    import oold.backend.postgres as postgres
+
+    seen: dict = {}
+
+    def fake_connect(conninfo, **kwargs):
+        seen.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(postgres.psycopg, "connect", fake_connect)
+    with pytest.raises(_Stop):
+        PostgresDocumentStore(dsn=dsn)
+    return seen
+
+
+def test_a_connect_timeout_is_set_by_default(monkeypatch):
+    """psycopg's own default retried for minutes per address before giving up."""
+    assert _captured_connect_kwargs(monkeypatch, "postgresql://h/db")["connect_timeout"] == 10
+
+
+def test_a_connect_timeout_in_the_dsn_wins(monkeypatch):
+    assert "connect_timeout" not in _captured_connect_kwargs(monkeypatch, "postgresql://h/db?connect_timeout=3")
+
+
+@pytest.mark.postgres
+def test_a_role_with_only_dml_on_an_existing_table_can_open_the_store(postgres_store):
+    """CREATE TABLE IF NOT EXISTS needs CREATE on the schema even when the table
+    exists - which a least-privilege role lacks, by default since PostgreSQL 15."""
+    import uuid
+
+    from psycopg import conninfo, sql
+
+    role = f"oold_dml_{uuid.uuid4().hex[:12]}"
+    admin = postgres_store._connection()
+    admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(sql.Identifier(role)))
+    try:
+        # no REVOKE needed: since PostgreSQL 15 a non-owner has no CREATE on
+        # public, and the CI matrix is 16-18. Revoking here would change the
+        # database of whoever points OOLD_TEST_POSTGRES_URL at a real server.
+        admin.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(role)))
+        admin.execute(
+            sql.SQL("GRANT SELECT, INSERT, UPDATE ON {} TO {}").format(
+                sql.Identifier(postgres_store.table), sql.Identifier(role)
+            )
+        )
+        dml_dsn = conninfo.make_conninfo(postgres_store.dsn, user=role, password="pw")
+        store = PostgresDocumentStore(dsn=dml_dsn, table=postgres_store.table)
+        try:
+            store.store_json_dicts({"ex:a": {"name": "one"}})
+            assert store.resolve_iris(["ex:a"]) == {"ex:a": {"name": "one"}}
+        finally:
+            store.close()
+    finally:
+        admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+        admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+@pytest.mark.postgres
+def test_the_first_call_after_a_dropped_connection_succeeds(postgres_store):
+    """psycopg marks a connection broken only after a call failed on it, so
+    without a retry one request fails per server restart or idle timeout."""
+    import psycopg
+
+    postgres_store.store_json_dicts({"ex:a": {"name": "one"}})
+    pid = postgres_store._connection().info.backend_pid
+    with psycopg.connect(postgres_store.dsn, autocommit=True) as admin:
+        admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+
+    assert postgres_store.resolve_iris(["ex:a"]) == {"ex:a": {"name": "one"}}
+
+
+@pytest.mark.postgres
+def test_resolve_answers_in_request_order(postgres_store):
+    postgres_store.store_json_dicts({"ex:zz": {"n": 1}, "ex:bb": {"n": 2}, "ex:aa": {"n": 3}})
+
+    assert list(postgres_store.resolve_iris(["ex:aa", "ex:zz", "ex:bb"])) == ["ex:aa", "ex:zz", "ex:bb"]
+
+
+@pytest.mark.postgres
+def test_a_batch_is_written_in_one_transaction(postgres_store):
+    """A row JSONB cannot hold - here a NUL character - rolls the whole batch back."""
+    import psycopg
+
+    with pytest.raises(psycopg.Error):
+        postgres_store.store_json_dicts({"ex:ok": {"name": "fine"}, "ex:bad": {"name": "a\x00b"}})
+
+    assert postgres_store.resolve_iris(["ex:ok"]) == {}

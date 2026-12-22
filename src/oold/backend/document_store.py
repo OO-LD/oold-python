@@ -26,9 +26,7 @@ class SimpleDictDocumentStore(Backend):
 
     _store: dict[str, dict] | None = None
     file_path: Path | str | None = None
-    # LinkedDataFormat | None matches the base attribute: a narrower mutable
-    # override would reject writes the base type allows
-    format: LinkedDataFormat | None = LinkedDataFormat.JSON
+    format: LinkedDataFormat = LinkedDataFormat.JSON
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -113,9 +111,7 @@ class SimpleDictDocumentStore(Backend):
 
 class SqliteDocumentStore(Backend):
     db_path: Path | str
-    # LinkedDataFormat | None matches the base attribute: a narrower mutable
-    # override would reject writes the base type allows
-    format: LinkedDataFormat | None = LinkedDataFormat.JSON
+    format: LinkedDataFormat = LinkedDataFormat.JSON
     persist_connection: bool = False
     _conn: sqlite3.Connection | None = None
 

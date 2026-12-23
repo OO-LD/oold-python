@@ -142,6 +142,7 @@ dev = [
     "pytest-cov>=7.0.0",
     "pytest-benchmark",
     "pytest-playwright",
+    "psutil>=5.9",
     "jsondiff",
     "panel",
     "pre-commit>=4.5.1",
@@ -253,6 +254,10 @@ markers = [
     "parity: compares this port against the reference harness",
     # Needs a live PostgreSQL; skips unless OOLD_TEST_POSTGRES_URL is set.
     "postgres: runs against a live PostgreSQL server",
+    # Slow scaling checks over the RDF scenarios; they skip unless selected with `-m scaling`.
+    "scaling: slow checks of how the RDF scenarios scale",
+    # Worker-subprocess checks of the RDF benchmark harness; they skip unless selected with `-m perf`.
+    "perf: subprocess checks of the RDF benchmark harness",
 ]
 
 [tool.deptry]
@@ -376,6 +381,15 @@ include = ["tests/test_compat_parity*.py", "tests/test_query_paths.py", "example
 
 [tool.ty.overrides.rules]
 unsupported-base = "ignore"
+
+[[tool.ty.overrides]]
+# IPython is optional. The ignore on its import is needed where it is absent,
+# as in CI, and reported as unused where it is installed. The import stays
+# static so deptry sees that the extras listing ipython use it.
+include = ["src/oold/utils/environment.py"]
+
+[tool.ty.overrides.rules]
+unused-ignore-comment = "ignore"
 
 [[tool.ty.overrides]]
 # The examples carry one deliberate blanket `# type: ignore` on an ungated

@@ -7,6 +7,14 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.1 (2026-12-23)
+
+### Build System
+
+- Keep the static IPython import, scope ty's unused-ignore
+  ([`8a3dd7d`](https://github.com/OO-LD/oold-python/commit/8a3dd7d27728e5e09246c5f31a52ec88a3a7cb99))
+
+
 ## v2.6.0 (2026-12-22)
 
 

@@ -2809,7 +2809,7 @@ wheels = [
 
 [[package]]
 name = "oold"
-version = "2.6.0"
+version = "2.6.1"
 source = { editable = "." }
 dependencies = [
     { name = "datamodel-code-generator" },

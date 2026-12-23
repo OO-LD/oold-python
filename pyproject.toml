@@ -383,6 +383,15 @@ include = ["tests/test_compat_parity*.py", "tests/test_query_paths.py", "example
 unsupported-base = "ignore"
 
 [[tool.ty.overrides]]
+# IPython is optional. The ignore on its import is needed where it is absent,
+# as in CI, and reported as unused where it is installed. The import stays
+# static so deptry sees that the extras listing ipython use it.
+include = ["src/oold/utils/environment.py"]
+
+[tool.ty.overrides.rules]
+unused-ignore-comment = "ignore"
+
+[[tool.ty.overrides]]
 # The examples carry one deliberate blanket `# type: ignore` on an ungated
 # optional chain (wiki_data). Under this repo's config the silenced rule is
 # already off, so ty reports the directive as unused - but it is load-bearing

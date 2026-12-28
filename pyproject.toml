@@ -128,6 +128,13 @@ all = [
     "psycopg[binary]>=3.2",
 ]
 
+[tool.uv]
+# The lock file format depends on the uv version: uv before 0.8.5 writes it
+# without `revision = 3`, and every release re-locks with CI's uv, so an old
+# local uv turns each lock change into a whole-file rewrite. The floor is the
+# version CI pins in .github/actions/setup-python-env.
+required-version = ">=0.10.12"
+
 [dependency-groups]
 dev = [
     # The validation extras are dev dependencies too, so `make test` and `make check` see them

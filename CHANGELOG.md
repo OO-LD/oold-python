@@ -7,6 +7,19 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.2 (2026-12-28)
+
+### Bug Fixes
+
+- Accept an inline allOf entry when aggregating generated schemas
+  ([`4ebf70b`](https://github.com/OO-LD/oold-python/commit/4ebf70b8bafdf1e0d2bb380e114f21afb87c5933))
+
+### Continuous Integration
+
+- Run macOS at the ends of the Python range, cancel superseded runs
+  ([`84db62d`](https://github.com/OO-LD/oold-python/commit/84db62d1715d873f38934fe221789f0f8a0c6d2b))
+
+
 ## v2.6.1 (2026-12-23)
 
 ### Build System

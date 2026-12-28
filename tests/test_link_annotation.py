@@ -40,11 +40,21 @@ class Person(LinkedBaseModel):
 
 
 class Employee(LinkedBaseModel):
-    """Every employee has an employer - declared, and enforced."""
+    """Every employee has an employer - declared, and enforced at construction.
+
+    ``required=False`` decouples the two axes for ``Loose``: the read still
+    promises an ``Org``, but partial data constructs.
+    """
 
     id: str
     type: str | None = "annot:Employee"
     employer: Link[Org] = OoldField()
+
+
+class Loose(LinkedBaseModel):
+    id: str
+    type: str | None = "annot:Loose"
+    employer: Link[Org] = OoldField(required=False)
 
 
 class Plain(LinkedBaseModel):
@@ -55,6 +65,7 @@ class Plain(LinkedBaseModel):
 
 Person.model_rebuild()
 Employee.model_rebuild()
+Loose.model_rebuild()
 Plain.model_rebuild()
 
 
@@ -77,7 +88,12 @@ def test_annotation_alone_declares_the_link():
 
 
 def test_schema_matches_the_plain_spelling():
-    """Pydantic is handed the target's schema, so the output is unchanged."""
+    """Both spellings declare a link, so both emit the same shape.
+
+    A link serialises to an IRI, and the published schema says so: an array of
+    strings here, a string for a to-one link. The ``$ref`` form belongs to code
+    generation, not to the document.
+    """
 
     def props(model):
         schema = model.model_json_schema()
@@ -85,10 +101,16 @@ def test_schema_matches_the_plain_spelling():
 
     annotated = props(Person)["knows"]
     plain = props(Plain)["knows"]
-    assert annotated["type"] == "array"
-    assert plain["anyOf"][0]["items"] == {"$ref": "#/$defs/Person"}
-    # the annotated form carries the None arm it declares
-    assert {"$ref": "#/$defs/Person"} in annotated["items"]["anyOf"]
+    reference = {"type": "string", "format": "iri-reference"}
+    assert annotated["type"] == plain["type"] == "array"
+    assert annotated["items"] == plain["items"] == reference
+    # neither model declares a $id, so there is no location to derive a range
+    # from; the legacy declaration keeps the keyword it states itself
+    assert "x-oold-range" not in annotated
+    assert plain["range"] == "Person"
+    # a to-one link is a bare IRI
+    assert props(Person)["employer"]["type"] == "string"
+    assert props(Person)["employer"]["format"] == "iri-reference"
 
 
 def test_construct_by_iri_object_and_json(store):
@@ -144,20 +166,28 @@ def test_optional_link_keeps_the_slot_of_an_unresolvable_reference(store):
     assert p.link_iris("knows") == ["annot:bob", "annot:nobody"]
 
 
-def test_mandatory_link_unset_raises_on_access_not_on_construction(store):
-    """Partial graph data must still load; the promise is about reading."""
-    e = Employee(id="annot:e")  # builds fine
+def test_a_bare_link_is_required_at_construction(store):
+    """A bare Link[T] is required like any other bare annotation."""
+    with pytest.raises(ValueError, match="employer is required"):
+        Employee(id="annot:e")
+
+
+def test_required_false_unset_raises_on_access_not_on_construction(store):
+    """The escape hatch: partial data still loads; the promise is about
+    reading, so the raise moves to the access."""
+    e = Loose(id="annot:e")  # builds fine
     with pytest.raises(LinkNotResolved, match="not set"):
         _ = e.employer
 
 
 def test_a_whole_chain_needs_one_except_not_a_guard_per_hop(store):
-    """The point of declaring a link mandatory."""
+    """The point of a non-optional read type. required=False lets partial
+    data construct while every hop still reads as a Node."""
 
     class Node(LinkedBaseModel):
         id: str
         type: str | None = "annot:Node"
-        parent: Link["Node"] = OoldField()
+        parent: Link["Node"] = OoldField(required=False)
 
     Node.model_rebuild()
     leaf = Node(id="annot:leaf", parent={"id": "annot:mid"})

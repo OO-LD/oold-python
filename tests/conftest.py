@@ -7,6 +7,8 @@ run already, which is why the fixtures below always restore.
 """
 
 import importlib.util
+import os
+import uuid
 
 import pytest
 
@@ -50,16 +52,67 @@ def _restore_global_registries():
 
     Classes registered at *module import* are left alone: they are set up before
     this fixture runs, so the snapshot already contains them.
-    """
-    from oold.model import _descriptor, _types
-    from oold.model.v1 import _descriptor as _descriptor_v1
 
-    registries = [interface._resolvers, _types, _descriptor._TYPE_REGISTRY, _descriptor_v1._TYPE_REGISTRY]
-    saved = [dict(r) for r in registries]
+    The controller registries hold a *list* per IRI, so the snapshot copies
+    those lists too - a shallow copy of the mapping shares them, and the
+    appends of one test then pile up in the next.
+    """
+    from oold.model import _controller_types, _descriptor, _types
+    from oold.model.v1 import _controller_types as _controller_types_v1
+    from oold.model.v1 import _descriptor as _descriptor_v1
+    from oold.model.v1 import _types as _types_v1
+
+    registries = [
+        interface._resolvers,
+        interface._backends,
+        _types,
+        _types_v1,
+        _controller_types,
+        _controller_types_v1,
+        _descriptor._TYPE_REGISTRY,
+        _descriptor_v1._TYPE_REGISTRY,
+        _descriptor_v1._CONTROLLER_REGISTRY,
+    ]
+    saved = [{k: list(v) if isinstance(v, list) else v for k, v in r.items()} for r in registries]
     yield
     for registry, snapshot in zip(registries, saved, strict=True):
         registry.clear()
         registry.update(snapshot)
+
+
+@pytest.fixture
+def make_postgres_store():
+    """Build PostgresDocumentStores on their own tables, dropped afterwards.
+
+    Skips unless ``OOLD_TEST_POSTGRES_URL`` points at a live server, so the
+    default suite and the OS/Python matrix never need one.
+    """
+    pytest.importorskip("psycopg")
+    dsn = os.environ.get("OOLD_TEST_POSTGRES_URL")
+    if not dsn:
+        pytest.skip("OOLD_TEST_POSTGRES_URL is not set")
+
+    from psycopg import sql
+
+    from oold.backend.postgres import PostgresDocumentStore
+
+    stores = []
+
+    def _make(table: str | None = None, **kwargs):
+        store = PostgresDocumentStore(dsn=dsn, table=table or f"entities_{uuid.uuid4().hex}", **kwargs)
+        stores.append(store)
+        return store
+
+    yield _make
+    for store in stores:
+        store._connection().execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(store.table)))
+        store.close()
+
+
+@pytest.fixture
+def postgres_store(make_postgres_store):
+    """A PostgresDocumentStore on its own table."""
+    return make_postgres_store()
 
 
 def pytest_configure(config):

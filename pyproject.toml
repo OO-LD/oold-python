@@ -9,7 +9,7 @@ keywords = ['python', 'linked-data', 'json-ld', 'pydantic', 'oo-ld']
 requires-python = ">=3.10,<4.0"
 # Version is managed by python-semantic-release (see [tool.semantic_release]).
 # Do not edit by hand; it is bumped automatically on merge to main.
-version = "1.0.2"
+version = "2.6.1"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -23,7 +23,11 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "pydantic>=2.0.0",
+    # 2.13 routes ModelPrivateAttr.get_default through resolve_default_value,
+    # which calls inspect.signature on the factory twice per private attribute
+    # per construction, uncached. LinkedBaseModel declares two, so every model
+    # in the stack costs ~40 us extra to build. Fixed upstream in 2.14.
+    "pydantic>=2.0.0,!=2.13.*",
     "datamodel-code-generator>=0.51.0,<0.55.0",
     "typing_extensions",
     "pyld",
@@ -63,6 +67,26 @@ mcp = [
     "referencing>=0.30",
     "click>=8.1",
 ]
+# The agent turns a schema into a validated instance with an LLM. Only the
+# bundled client adapter needs anything: the enforcement model and the
+# per-provider schema preparation are stdlib, and a consumer that brings its
+# own ChatClient implementation needs no extra at all.
+#
+# langchain-core, not langchain: this is the message and chat-model interface
+# only, without the agent framework or any provider package. A consumer
+# installs the provider integration it actually uses.
+agent = [
+    # The commit gate validates an answer against the schema the arm declared,
+    # so the agent needs the validator, which needs a JSON Schema implementation.
+    # A gate that only checked a class name against a list would be a string
+    # filter wearing a validator's name.
+    "jsonschema[format-nongpl]>=4.20",
+    "langchain-core>=0.3",
+    "referencing>=0.30",
+]
+postgres = [
+    "psycopg[binary]>=3.2",
+]
 UI-panel = [
     "panel",
     "jupyter_bokeh",
@@ -100,6 +124,8 @@ all = [
     "referencing>=0.30",
     "click>=8.1",
     "mcp>=1.2",
+    "langchain-core>=0.3",
+    "psycopg[binary]>=3.2",
 ]
 
 [dependency-groups]
@@ -110,10 +136,13 @@ dev = [
     "referencing>=0.30",
     "click>=8.1",
     "mcp>=1.2",
+    "langchain-core>=0.3",
+    "psycopg[binary]>=3.2",
     "pytest",
     "pytest-cov>=7.0.0",
     "pytest-benchmark",
     "pytest-playwright",
+    "psutil>=5.9",
     "jsondiff",
     "panel",
     "pre-commit>=4.5.1",
@@ -189,7 +218,10 @@ exclude = [
 # (Model["iri"], obj.links[Field == ...]). The following checks fire on these
 # intentional, runtime-valid metaprogramming patterns rather than real bugs, so
 # they are downgraded to keep `ty check` meaningful without mass inline ignores.
-unresolved-attribute = "ignore"
+# ty 0.0.107 split the old unresolved-attribute into missing-attribute and
+# missing-union-attribute; both stay down for the same reason.
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
 not-subscriptable = "ignore"
 # Assigning an IRI to a link field is no longer a reason for this one: the
 # Link[T] / LinkList[T] annotations type both directions, and the override below
@@ -198,16 +230,20 @@ not-subscriptable = "ignore"
 invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
 unknown-argument = "ignore"
-invalid-return-type = "ignore"
+invalid-explicit-return = "ignore"
 unsupported-operator = "ignore"
 no-matching-overload = "ignore"
-invalid-method-override = "ignore"
+incompatible-method-override = "ignore"
 not-iterable = "ignore"
 invalid-type-form = "ignore"
 missing-argument = "ignore"
-call-non-callable = "ignore"
+not-callable = "ignore"
 too-many-positional-arguments = "ignore"
 subclass-of-final-class = "ignore"
+# pydantic v1 models override `Config` with a narrower class on purpose - that
+# is how pydantic v1 configuration works, so the override rule has nothing to
+# say about it.
+incompatible-attribute-override = "ignore"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -216,6 +252,12 @@ markers = [
     # Opt-in parity tests against a local oold-schema checkout; see
     # tests/test_validation/test_parity_live.py. They skip unless OOLD_SCHEMA_DIR is set.
     "parity: compares this port against the reference harness",
+    # Needs a live PostgreSQL; skips unless OOLD_TEST_POSTGRES_URL is set.
+    "postgres: runs against a live PostgreSQL server",
+    # Slow scaling checks over the RDF scenarios; they skip unless selected with `-m scaling`.
+    "scaling: slow checks of how the RDF scenarios scale",
+    # Worker-subprocess checks of the RDF benchmark harness; they skip unless selected with `-m perf`.
+    "perf: subprocess checks of the RDF benchmark harness",
 ]
 
 [tool.deptry]
@@ -330,6 +372,37 @@ branch = true
 source = ["src"]
 
 [[tool.ty.overrides]]
+# The parity tests build the same model over both bindings by iterating a
+# `base` variable whose type is a union of the two classes. ty cannot compute
+# an MRO over a union base; the pattern is correct at runtime and is the whole
+# point of these files. ty 0.0.107 exits 1 on warnings, so a tolerated warning
+# is no longer an option - it is silenced where it is deliberate.
+include = ["tests/test_compat_parity*.py", "tests/test_query_paths.py", "examples/check_binding_features.py"]
+
+[tool.ty.overrides.rules]
+unsupported-base = "ignore"
+
+[[tool.ty.overrides]]
+# IPython is optional. The ignore on its import is needed where it is absent,
+# as in CI, and reported as unused where it is installed. The import stays
+# static so deptry sees that the extras listing ipython use it.
+include = ["src/oold/utils/environment.py"]
+
+[tool.ty.overrides.rules]
+unused-ignore-comment = "ignore"
+
+[[tool.ty.overrides]]
+# The examples carry one deliberate blanket `# type: ignore` on an ungated
+# optional chain (wiki_data). Under this repo's config the silenced rule is
+# already off, so ty reports the directive as unused - but it is load-bearing
+# for every downstream config where the rule runs, which is who examples are
+# written for.
+include = ["examples/**"]
+
+[tool.ty.overrides.rules]
+unused-type-ignore-comment = "ignore"
+
+[[tool.ty.overrides]]
 # The static contract of the link and query API is asserted here, so the rules
 # it exercises must actually run - the repo-wide downgrades above would
 # otherwise make every assert_type in it vacuous.
@@ -338,5 +411,6 @@ include = ["tests/typing/**"]
 [tool.ty.overrides.rules]
 invalid-argument-type = "error"
 invalid-assignment = "error"
-unresolved-attribute = "error"
+missing-attribute = "error"
+missing-union-attribute = "error"
 not-subscriptable = "error"

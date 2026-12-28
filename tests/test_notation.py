@@ -11,7 +11,7 @@ inline object and a reference.
 """
 
 import pytest
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from oold.backend.document_store import SimpleDictDocumentStore
 from oold.backend.interface import SetResolverParam, set_resolver
@@ -37,9 +37,10 @@ class Person(OoldModel):
     type: str | None = "ex:NPerson"
     # target inferred from the annotation, no range= needed
     knows: list["Person"] = OoldField()
-    # Link[T] inside the annotation
+    # Link[T] inside the annotation; the None arm keeps it optional, since a
+    # bare Link annotation is required like any other bare annotation
     employer: Link[Org] | None = Field(default=None)
-    friends: list[Link["Person"]] = OoldField()
+    friends: list[Link["Person"]] | None = OoldField()
     # union: literal text | inline object | reference
     location: str | Location | None = OoldField(link=True)
 
@@ -219,14 +220,34 @@ def test_range_is_derived_from_the_annotation():
     """Presence of ``x-oold-range`` is what makes a property a link, so the
     annotation has to put it there - otherwise the recommended declaration
     emits a schema that does not round-trip through code generation, and the
-    only way to get one is to repeat the target in ``OoldField(range=...)``."""
-    props = _properties(Person)
-    assert props["knows"]["x-oold-range"] == Person.get_cls_iri()
-    assert props["friends"]["x-oold-range"] == Person.get_cls_iri()
-    assert props["employer"]["x-oold-range"] == Org.get_cls_iri()
-    assert props["location"]["x-oold-range"] == Location.get_cls_iri()
+    only way to get one is to repeat the target in ``OoldField(range=...)``.
+
+    It is the target's **location** - its ``$id`` - because a consumer
+    dereferences it: code generation fetches the schema, a form editor renders
+    the targets it allows.
+    """
+
+    class Located(OoldModel):
+        model_config = ConfigDict(json_schema_extra={"$id": "https://example.org/NLocated"})
+        id: str
+        type: str | None = "ex:NLocated"
+        peer: Link["Located"] = OoldField()
+
+    Located.model_rebuild()
+    props = _properties(Located)
+    assert props["peer"]["x-oold-range"] == "https://example.org/NLocated"
     # the marker was a stand-in for the range; it goes once the range is there
-    assert "x-oold-link" not in props["knows"]
+    assert "x-oold-link" not in props["peer"]
+
+
+def test_a_class_that_does_not_say_where_its_schema_lives_has_no_range():
+    """get_cls_iri() answers identity - it merges the $id with the type field's
+    defaults, which are the instances' rdf:type. Deriving a range from it
+    published identities with nothing to fetch at them. Without a $id there is
+    no location to publish; `format` still marks the property a reference."""
+    props = _properties(Person)  # declares a type default, no $id
+    assert "x-oold-range" not in props["knows"]
+    assert props["knows"]["items"]["format"] == "iri-reference"
 
 
 def test_an_explicit_range_is_not_overwritten():
@@ -239,16 +260,17 @@ def test_an_explicit_range_is_not_overwritten():
     assert _properties(Explicit)["target"]["x-oold-range"] == "Legacy.json"
 
 
-def test_required_is_a_field_argument_not_the_annotation():
-    """Requiredness and the read type are separate questions. A self-link needs
-    them to differ: father reads as a Person so a walk needs no guard per hop,
-    while no real dataset can require every person to name one."""
+def test_required_follows_the_annotation_and_the_field_argument_overrides():
+    """Requiredness follows the annotation, as it does for every other pydantic
+    field. The field argument exists only to make the two axes differ: a
+    self-link over sparse data reads as a Chain so a walk needs no guard per
+    hop, while the schema does not demand that every record names one."""
 
     class Chain(OoldModel):
         id: str
         type: str | None = "ex:NChain"
-        father: Link["Chain"] = OoldField()
-        manager: Link["Org"] = OoldField(required=True)
+        father: Link["Chain"] = OoldField(required=False)
+        manager: Link["Org"]
 
     Chain.model_rebuild()
 
@@ -258,11 +280,12 @@ def test_required_is_a_field_argument_not_the_annotation():
     with pytest.raises(LinkNotResolved):
         _ = c.father  # optional to supply, still mandatory to read
 
-    props = _properties(Chain)
-    assert props["manager"]["x-oold-required-iri"] is True
-    # a plain JSON Schema validator only sees the standard array
+    # the schema states requiredness through `required` and nothing else;
+    # x-oold-required-iri is an oold-python field annotation and stays internal
     assert "manager" in _required(Chain)
     assert "father" not in _required(Chain)
+    assert "x-oold-required-iri" not in _properties(Chain)["manager"]
+    assert Chain.__link_fields__["manager"].required_iri is True
 
 
 def test_required_iri_is_still_accepted():
@@ -276,14 +299,15 @@ def test_required_iri_is_still_accepted():
     Old.model_rebuild()
     with pytest.raises(ValueError, match="manager is required"):
         Old(id="ex:o")
-    assert _properties(Old)["manager"]["x-oold-required-iri"] is True
+    assert "manager" in _required(Old)
+    assert Old.__link_fields__["manager"].required_iri is True
 
 
-def test_a_link_annotation_without_a_default_is_required():
-    """No default means required, as it does anywhere else in Python. A link is
-    never required at the pydantic level - its value is routed out before
-    validation - so this used to fail with a misleading "Field required" about
-    a value that had in fact been supplied."""
+def test_a_bare_link_annotation_is_required():
+    """A bare ``Link[T]`` is required, exactly as a bare ``x: int`` is -
+    optionality is declared with ``Optional[...]``, not inferred from the kind
+    of field. Sparse data declares the ``None`` arm or passes
+    ``required=False``; see issue #159."""
 
     class Bare(OoldModel):
         id: str
@@ -291,6 +315,18 @@ def test_a_link_annotation_without_a_default_is_required():
         manager: Link["Org"]
 
     Bare.model_rebuild()
-    assert Bare(id="ex:b", manager="ex:acme").link_iris("manager") == "ex:acme"
     with pytest.raises(ValueError, match="manager is required"):
         Bare(id="ex:b")
+    assert Bare(id="ex:b", manager="ex:acme").link_iris("manager") == "ex:acme"
+    assert Bare.__link_fields__["manager"].required_iri is True
+    assert "manager" in _required(Bare)
+
+    class Sparse(OoldModel):
+        id: str
+        type: str | None = "ex:NSparse"
+        manager: Link["Org"] | None = None
+
+    Sparse.model_rebuild()
+    assert Sparse(id="ex:s").link_iris("manager") is None  # constructs unset
+    assert Sparse.__link_fields__["manager"].required_iri is False
+    assert "manager" not in _required(Sparse)

@@ -22,13 +22,11 @@ _MISSING = object()
 def _lookup(document: Any, field: str) -> Any:
     """The value a condition field points at, or ``_MISSING``.
 
-    A literal key wins, so a document whose key contains a dot keeps matching
-    as before. Otherwise the field is a dotted path into embedded objects.
+    The field is a dotted path into embedded objects, read the same way in
+    every store.
     """
     if not isinstance(document, dict):
         return _MISSING
-    if field in document:
-        return document[field]
     value: Any = document
     for segment in field_path(field):
         if not isinstance(value, dict) or segment not in value:

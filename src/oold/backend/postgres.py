@@ -94,9 +94,19 @@ class PostgresDocumentStore(Backend):
         super().__init__(**kwargs)
         self._ensure_schema()
 
-    def _exists(self, conn: psycopg.Connection, name: str) -> bool:
+    def _relkind(self, conn: psycopg.Connection, name: str) -> str | None:
+        """The kind of the relation called ``name`` - ``r`` table, ``i`` index - or None."""
         quoted = sql.Identifier(name).as_string(conn)
-        return conn.execute("SELECT to_regclass(%s)", (quoted,)).fetchone()[0] is not None
+        row = conn.execute("SELECT relkind FROM pg_class WHERE oid = to_regclass(%s)", (quoted,)).fetchone()
+        return row[0] if row else None
+
+    def _indexes_table(self, conn: psycopg.Connection, index: str) -> bool:
+        """Whether ``index`` is an index on this store's table."""
+        row = conn.execute(
+            "SELECT indrelid = to_regclass(%s) FROM pg_index WHERE indexrelid = to_regclass(%s)",
+            (sql.Identifier(self.table).as_string(conn), sql.Identifier(index).as_string(conn)),
+        ).fetchone()
+        return bool(row and row[0])
 
     def _ensure_schema(self) -> None:
         """Create the table and index unless they already exist.
@@ -113,11 +123,28 @@ class PostgresDocumentStore(Backend):
         """
         conn = self._connection()
         table = sql.Identifier(self.table)
-        if not self._exists(conn, self.table):
+        kind = self._relkind(conn, self.table)
+        if kind is None:
             with contextlib.suppress(errors.DuplicateTable, errors.UniqueViolation):
                 conn.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} (id TEXT PRIMARY KEY, data JSONB)").format(table))
+        elif kind not in ("r", "p"):
+            # e.g. the GIN index of another store's table: IF NOT EXISTS would
+            # skip quietly and the first write fail with "cannot open relation"
+            raise ValueError(
+                f"{self.table!r} already exists and is not a table (relkind {kind!r}); choose another table name"
+            )
         index = f"{self.table}_gin"
-        if self.index and not self._exists(conn, index):
+        if not self.index:
+            return
+        if self._relkind(conn, index) is not None:
+            if not self._indexes_table(conn, index):
+                # a relation of that name exists but is not this table's
+                # index: IF NOT EXISTS would skip and leave the table unindexed
+                raise ValueError(
+                    f"{index!r} already exists and is not the GIN index of {self.table!r}; "
+                    "choose another table name or pass index=False"
+                )
+        else:
             with contextlib.suppress(errors.DuplicateTable, errors.UniqueViolation):
                 conn.execute(
                     sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} USING GIN (data jsonb_path_ops)").format(

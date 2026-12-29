@@ -3,7 +3,7 @@ from abc import abstractmethod
 from enum import Enum
 from typing import Union
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from oold.static import GenericLinkedBaseModel
 
@@ -57,10 +57,18 @@ class ResolveResult(BaseModel):
 
 
 def field_path(field: str) -> list[str]:
-    """Split a condition field into path segments: ``"address.city"`` -> ``["address", "city"]``."""
+    """Split a condition field into path segments: ``"address.city"`` -> ``["address", "city"]``.
+
+    Every segment is a Python identifier, which is exactly what attribute
+    chaining (``Person.address.city``) produces. A segment like ``0`` or
+    ``2024`` is rejected rather than read as either a key or a list index: the
+    stores disagreed on that, and JSONPath, the reference here, rejects a digit
+    after a dot too.
+    """
     segments = field.split(".")
-    if not all(segments):
-        raise ValueError(f"Invalid field path {field!r}: empty segment")
+    for segment in segments:
+        if not segment.isidentifier():
+            raise ValueError(f"Invalid field path {field!r}: segment {segment!r} is not a Python identifier")
     return segments
 
 
@@ -80,10 +88,23 @@ class Query(BaseModel):
 
 class Condition(BaseModel):
     field: str
-    operator: ComparisonOperator | None = None
+    # A condition without an operator means equality, in every store: the
+    # in-memory store used to raise on it while Postgres and SPARQL compared.
+    operator: ComparisonOperator | None = ComparisonOperator.EQ
     # bool first: pydantic would otherwise coerce True to the int 1, and in JSON
     # and SPARQL 1 is not true, so a bool field could never match
     value: bool | str | int | float | None = None
+
+    @field_validator("field")
+    @classmethod
+    def _path_of_identifiers(cls, field: str) -> str:
+        field_path(field)
+        return field
+
+    @field_validator("operator")
+    @classmethod
+    def _none_is_equality(cls, operator: ComparisonOperator | None) -> ComparisonOperator:
+        return operator or ComparisonOperator.EQ
 
     # override the == operator
     def __eq__(self, other):

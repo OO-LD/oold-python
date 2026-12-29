@@ -196,7 +196,10 @@ def test_hostile_field_names_and_values_are_plain_data(postgres_store):
 
     assert _ids(postgres_store, _eq("name", "O'Brien")) == ["ex:a"]
     assert _ids(postgres_store, _eq("name", "x' OR '1'='1")) == []
-    assert _ids(postgres_store, _eq(hostile_field, "yes")) == ["ex:a"]
+    # a hostile field never reaches SQL: a path is Python identifiers only, so
+    # the condition is refused when it is built
+    with pytest.raises(ValueError, match="not a Python identifier"):
+        _eq(hostile_field, "yes")
     assert postgres_store.resolve_iris(["ex:a"])  # the table survived
 
 
@@ -314,3 +317,31 @@ def test_a_batch_is_written_in_one_transaction(postgres_store):
         postgres_store.store_json_dicts({"ex:ok": {"name": "fine"}, "ex:bad": {"name": "a\x00b"}})
 
     assert postgres_store.resolve_iris(["ex:ok"]) == {}
+
+
+@pytest.mark.postgres
+def test_a_table_name_taken_by_another_stores_index_fails_at_construction(postgres_store, make_postgres_store):
+    """`{table}_gin` is the index of `table`; a store on a table of that name used
+    to construct fine and fail on the first write with "cannot open relation"."""
+    with pytest.raises(ValueError, match="is not a table"):
+        make_postgres_store(table=f"{postgres_store.table}_gin")
+
+
+@pytest.mark.postgres
+def test_an_index_name_taken_by_another_relation_fails_at_construction(make_postgres_store):
+    """The index name is taken by a table, so IF NOT EXISTS would skip quietly and
+    leave the store unindexed."""
+    import uuid
+
+    from psycopg import sql
+
+    table = f"clash_{uuid.uuid4().hex[:12]}"
+    blocker = make_postgres_store(table=f"{table}_gin", index=False)
+    try:
+        with pytest.raises(ValueError, match="is not the GIN index"):
+            make_postgres_store(table=table)
+        assert make_postgres_store(table=table, index=False).table == table
+    finally:
+        conn = blocker._connection()
+        for name in (table, f"{table}_gin"):
+            conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(name)))

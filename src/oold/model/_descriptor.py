@@ -40,6 +40,7 @@ behaviour off entirely and leaves plain pydantic.
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -64,6 +65,7 @@ from typing import (
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SerializationInfo, model_serializer
 from pydantic._internal._model_construction import ModelMetaclass
 from pydantic_core import PydanticUndefined
+from typing_extensions import Self
 
 from oold.backend import interface
 from oold.backend.interface import (
@@ -162,8 +164,6 @@ def _neutralise_link_defaults(namespace: dict) -> dict[str, Any]:
     the time ``__pydantic_init_subclass__`` sees the fields the core schema -
     defaults included - has already been built.
     """
-    import copy as _copy
-
     defaults: dict[str, Any] = {}
 
     def _is_link_field_info(info: Any) -> bool:
@@ -182,7 +182,7 @@ def _neutralise_link_defaults(namespace: dict) -> dict[str, Any]:
         # SHARED = Field(...) assigned to several classes), and mutating it in
         # place stripped that default process-wide, including from plain
         # BaseModels that have nothing to do with links.
-        info = _copy.copy(info)
+        info = copy.copy(info)
         info.default = None
         info.default_factory = None
         # FieldInfo.from_annotated_attribute rebuilds the field from
@@ -944,6 +944,21 @@ class LinkResultList(list[T]):
         self._sync()
         return self
 
+    def __copy__(self) -> LinkResultList[T]:
+        # Return an unbound shallow copy: default list reconstruction copies
+        # __dict__ (including _owner) and replays append(), which would call
+        # _sync() and overwrite the original owner's cached list.
+        return LinkResultList(list.__iter__(self))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> LinkResultList[T]:
+        # Build an unbound deep copy directly without calling append()/_sync():
+        # neither copies the owner graph on standalone deepcopy(m.links) nor
+        # writes to a half-built owner if a bound list is reached during copy.
+        copied: LinkResultList[T] = LinkResultList()
+        memo[id(self)] = copied
+        list.extend(copied, (copy.deepcopy(item, memo) for item in list.__iter__(self)))
+        return copied
+
     @overload
     def __getitem__(self, index: Condition | bool) -> LinkResultList[T]: ...
 
@@ -1692,6 +1707,42 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
     deduplicated by identity instead of raising - silently different from both
     the legacy binding and plain pydantic.
     """
+
+    def __copy__(self) -> Self:
+        # Reading a link caches the resolved value (including a bound
+        # LinkResultList) in __dict__ so warm reads bypass the descriptor.
+        # Drop cached links during copy so the new instance never holds a list
+        # still bound to self and re-binds cleanly on next read.
+        cached = {name: self.__dict__.pop(name) for name in type(self).__link_fields__ if name in self.__dict__}
+        try:
+            copied = super().__copy__()
+        finally:
+            self.__dict__.update(cached)
+        if copied.__pydantic_private__ is not None:
+            if "_links" in copied.__pydantic_private__:
+                copied.__pydantic_private__["_links"] = {
+                    k: list(v) if isinstance(v, list) else v for k, v in self._links.items()
+                }
+            if "_extra_iris" in copied.__pydantic_private__:
+                copied.__pydantic_private__["_extra_iris"] = dict(self._extra_iris)
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        # Excluding cached link entries from __dict__ avoids copying a bound
+        # LinkResultList while the new instance lacks __pydantic_private__, and
+        # prevents an unbound copy from shadowing the descriptor on the copy.
+        cached = {name: self.__dict__.pop(name) for name in type(self).__link_fields__ if name in self.__dict__}
+        try:
+            return super().__deepcopy__(memo)
+        finally:
+            self.__dict__.update(cached)
+
+    def __getstate__(self) -> dict[Any, Any]:
+        state = super().__getstate__()
+        links = type(self).__link_fields__
+        if links and state.get("__dict__"):
+            state["__dict__"] = {k: v for k, v in state["__dict__"].items() if k not in links}
+        return state
 
     def __setattr__(self, name: str, value: Any, internal: bool = False) -> None:
         # internal=True means "write the value as given": BaseController passes

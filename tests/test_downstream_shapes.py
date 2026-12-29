@@ -32,6 +32,26 @@ class TargetV1(BaseModelV1):
     label: str | None = None
 
 
+class _PickleChildV2(LinkedBaseModel):
+    id: str
+    label: str | None = None
+
+
+class _PickleParentV2(LinkedBaseModel):
+    id: str
+    children: list[_PickleChildV2] | None = Field(None, json_schema_extra={"range": "_PickleChildV2"})
+
+
+class _PickleChildV1(LinkedBaseModelV1):
+    id: str
+    label: str | None = None
+
+
+class _PickleParentV1(LinkedBaseModelV1):
+    id: str
+    children: list[_PickleChildV1] | None = FieldV1(None, range="_PickleChildV1")
+
+
 def test_subclass_may_redeclare_a_link_field():
     class Base(LinkedBaseModel):
         id: str
@@ -350,3 +370,283 @@ def test_serialising_after_a_partial_resolution(linked_store):
     m = M(id="ex:m", refs=["ex:ok", "ex:missing"])
     assert [r.label if r else None for r in m.refs] == ["resolvable", None]
     assert m.to_json()["refs"] == ["ex:ok", "ex:missing"]
+
+
+@pytest.mark.parametrize("base", [LinkedBaseModel, LinkedBaseModelV1], ids=["v2", "v1"])
+def test_deepcopy_after_reading_to_many_link_rebinds_and_isolates(base):
+    """Reading a to-many link caches a bound LinkResultList in __dict__.
+    copy.deepcopy() used to replay LinkResultList.append() while the new owner
+    had no _links yet, raising AttributeError. The copy must succeed, re-bind
+    to itself on next read, and stay isolated from the original."""
+    import copy
+
+    field = Field if base is LinkedBaseModel else FieldV1
+    extra = {"json_schema_extra": {"range": "Item"}} if base is LinkedBaseModel else {"range": "Item"}
+
+    class Item(base):
+        id: str | None = None
+        name: str
+
+    class Container(base):
+        id: str
+        items: list[Item] | None = field(None, **extra)
+
+    if base is LinkedBaseModel:
+        Container.model_rebuild()
+    else:
+        Container.update_forward_refs(Item=Item)
+
+    orig = Container(id="ex:c", items=[Item(id="ex:i1", name="first")])
+    # Reading caches the bound LinkResultList in orig.__dict__["items"].
+    assert [x.name for x in orig.items] == ["first"]
+    assert "items" in orig.__dict__
+
+    copied = copy.deepcopy(orig)
+    # Original keeps its cached list bound to itself; copy re-binds on read.
+    assert orig.__dict__["items"]._owner is orig
+    assert "items" not in copied.__dict__
+    assert [x.name for x in copied.items] == ["first"]
+    assert copied.items._owner is copied
+    assert copied.items[0] is not orig.items[0]
+
+    # Mutating the copied list syncs to copied._links without affecting orig.
+    copied.items[0].name = "edited"
+    copied.items.append(Item(id="ex:i2", name="second"))
+    assert orig.items[0].name == "first"
+    assert [x.name for x in orig.items] == ["first"]
+    assert orig.to_json()["items"] == ["ex:i1"]
+    assert copied.to_json()["items"] == ["ex:i1", "ex:i2"]
+
+
+@pytest.mark.parametrize("base", [LinkedBaseModel, LinkedBaseModelV1], ids=["v2", "v1"])
+def test_deepcopy_controller_reading_to_many_link_in_init(base):
+    """Downstream controllers (e.g. DataToolMixin.__init__) read a to-many link
+    during __init__ and later pass the instance to copy.deepcopy()."""
+    import copy
+
+    from oold.model import BaseController
+
+    field = Field if base is LinkedBaseModel else FieldV1
+    extra = {"json_schema_extra": {"range": "Storage"}} if base is LinkedBaseModel else {"range": "Storage"}
+
+    class Storage(base):
+        id: str | None = None
+        name: str
+
+    class ServerModel(base):
+        id: str
+        storage_locations: list[Storage] | None = field(None, **extra)
+
+    class ServerController(BaseController, ServerModel):
+        auto_archive: bool = True
+
+        def __init__(self, **data):
+            super().__init__(**data)
+            if self.auto_archive:
+                # Implicit read during init, matching DataToolMixin.__init__
+                self.__setattr__("_archive_count", len(self.storage_locations), internal=True)
+
+    if base is LinkedBaseModel:
+        ServerModel.model_rebuild()
+        ServerController.model_rebuild()
+    else:
+        ServerModel.update_forward_refs(Storage=Storage)
+        ServerController.update_forward_refs(Storage=Storage)
+
+    srv = ServerController(id="ex:srv", storage_locations=[Storage(id="ex:db1", name="db")])
+    copied = copy.deepcopy(srv)
+    assert copied._archive_count == 1
+    assert [s.name for s in copied.storage_locations] == ["db"]
+    assert copied.storage_locations._owner is copied
+    assert copied.storage_locations[0] is not srv.storage_locations[0]
+
+
+@pytest.mark.parametrize("base", [LinkedBaseModel, LinkedBaseModelV1], ids=["v2", "v1"])
+def test_shallow_copy_and_model_copy_after_to_many_link_read(base):
+    """copy.copy() and model_copy()/copy() must not leave the copy holding a
+    LinkResultList still bound to the original, nor fail when deep-copying
+    with update=..."""
+    import copy
+
+    field = Field if base is LinkedBaseModel else FieldV1
+    extra = {"json_schema_extra": {"range": "Item"}} if base is LinkedBaseModel else {"range": "Item"}
+
+    class Item(base):
+        id: str
+        name: str
+
+    class Container(base):
+        id: str
+        items: list[Item] | None = field(None, **extra)
+
+    if base is LinkedBaseModel:
+        Container.model_rebuild()
+    else:
+        Container.update_forward_refs(Item=Item)
+
+    orig = Container(id="ex:c", items=[Item(id="ex:i1", name="first")])
+    _ = orig.items
+
+    shallow = copy.copy(orig)
+    assert shallow.items._owner is shallow
+    shallow.items.append(Item(id="ex:i2", name="second"))
+    assert orig.to_json()["items"] == ["ex:i1"]
+    assert shallow.to_json()["items"] == ["ex:i1", "ex:i2"]
+
+    if base is LinkedBaseModel:
+        deep_mc = orig.model_copy(deep=True)
+        deep_upd = orig.model_copy(deep=True, update={"id": "ex:c2"})
+        shallow_mc = orig.model_copy(deep=False)
+    else:
+        deep_mc = orig.copy(deep=True)
+        deep_upd = orig.copy(deep=True, update={"id": "ex:c2"})
+        shallow_mc = orig.copy(deep=False)
+
+    for variant in (deep_mc, deep_upd, shallow_mc):
+        assert variant.items._owner is variant
+    assert deep_mc.items[0] is not orig.items[0]
+    assert deep_upd.id == "ex:c2"
+    assert deep_upd.items[0] is not orig.items[0]
+    shallow_mc.items.append(Item(id="ex:i3", name="third"))
+    assert orig.to_json()["items"] == ["ex:i1"]
+    assert shallow_mc.to_json()["items"] == ["ex:i1", "ex:i3"]
+
+
+@pytest.mark.parametrize("base", [LinkedBaseModel, LinkedBaseModelV1], ids=["v2", "v1"])
+def test_standalone_link_result_list_copy_and_deepcopy_are_unbound(base):
+    """Copying a LinkResultList directly must return an unbound copy without
+    copying the owner or mutating the owner's cached list."""
+    import copy
+
+    field = Field if base is LinkedBaseModel else FieldV1
+    extra = {"json_schema_extra": {"range": "Item"}} if base is LinkedBaseModel else {"range": "Item"}
+
+    class Item(base):
+        id: str
+        name: str
+
+    class Container(base):
+        id: str
+        items: list[Item] | None = field(None, **extra)
+
+    if base is LinkedBaseModel:
+        Container.model_rebuild()
+    else:
+        Container.update_forward_refs(Item=Item)
+
+    orig = Container(id="ex:c", items=[Item(id="ex:i1", name="first")])
+    bound = orig.items
+
+    shallow = copy.copy(bound)
+    assert shallow._owner is None
+    assert shallow._field is None
+    assert orig.__dict__["items"] is bound
+    shallow.append(Item(id="ex:i2", name="second"))
+    assert [x.id for x in orig.items] == ["ex:i1"]
+    assert orig.to_json()["items"] == ["ex:i1"]
+
+    deep = copy.deepcopy(bound)
+    assert deep._owner is None
+    assert deep._field is None
+    assert deep[0] is not bound[0]
+    deep[0].name = "changed"
+    deep.append(Item(id="ex:i3", name="third"))
+    assert orig.items[0].name == "first"
+    assert orig.to_json()["items"] == ["ex:i1"]
+
+
+def test_deepcopy_after_resolved_to_many_link_skips_extra_fetches_and_keeps_unresolved(linked_store):
+    """Resolved refs survive deepcopy without extra backend calls, and
+    unresolved slots keep their IRIs across deepcopy and subsequent appends."""
+    import copy
+
+    from oold.backend.document_store import SimpleDictDocumentStore
+    from oold.backend.interface import SetResolverParam, set_resolver
+
+    calls = []
+
+    class CountingStore(SimpleDictDocumentStore):
+        def resolve_iris(self, iris):
+            calls.append(list(iris))
+            return super().resolve_iris(iris)
+
+    store = CountingStore()
+    store.store_json_dicts({"dc:ok": {"id": "dc:ok", "label": "resolved"}})
+    set_resolver(SetResolverParam(iri="dc", resolver=store))
+
+    class M(LinkedBaseModel):
+        id: str
+        refs: list[Target] | None = Field(None, json_schema_extra={"range": "Target"})
+
+    M.model_rebuild()
+
+    # Fully resolved: reading the copy should not hit the backend again.
+    resolved_only = M(id="dc:m1", refs=["dc:ok"])
+    assert [r.label for r in resolved_only.refs] == ["resolved"]
+    fetches_before = len(calls)
+    copied_ok = copy.deepcopy(resolved_only)
+    assert [r.label for r in copied_ok.refs] == ["resolved"]
+    assert len(calls) == fetches_before
+    assert copied_ok.refs[0] is not resolved_only.refs[0]
+
+    # Partial resolution: unresolved IRI must survive deepcopy + append.
+    partial = M(id="dc:m2", refs=["dc:ok", "dc:missing"])
+    assert [r.label if r else None for r in partial.refs] == ["resolved", None]
+    copied_partial = copy.deepcopy(partial)
+    assert copied_partial.to_json()["refs"] == ["dc:ok", "dc:missing"]
+    assert [r.label if r else None for r in copied_partial.refs] == ["resolved", None]
+    copied_partial.refs.append(Target(id="dc:new", label="added"))
+    assert copied_partial.to_json()["refs"] == ["dc:ok", "dc:missing", "dc:new"]
+    assert partial.to_json()["refs"] == ["dc:ok", "dc:missing"]
+
+
+@pytest.mark.parametrize("base", [LinkedBaseModel, LinkedBaseModelV1], ids=["v2", "v1"])
+def test_deepcopy_handles_cyclic_links_after_read(base):
+    """A cyclic graph read through a to-many link must deepcopy cleanly
+    without infinite recursion and preserve object identity inside the copy."""
+    import copy
+
+    field = Field if base is LinkedBaseModel else FieldV1
+    extra = {"json_schema_extra": {"range": "Node"}} if base is LinkedBaseModel else {"range": "Node"}
+
+    class Node(base):
+        id: str
+        parent: "Node | None" = field(None, **extra)
+        children: "list[Node] | None" = field(None, **extra)
+
+    if base is LinkedBaseModel:
+        Node.model_rebuild()
+    else:
+        Node.update_forward_refs(Node=Node)
+
+    root = Node(id="ex:root")
+    child = Node(id="ex:child", parent=root)
+    root.children = [child]
+    assert root.children[0] is child
+    assert child.parent is root
+
+    copied_root = copy.deepcopy(root)
+    assert copied_root is not root
+    assert copied_root.children._owner is copied_root
+    assert copied_root.children[0] is not child
+    assert copied_root.children[0].parent is copied_root
+
+
+@pytest.mark.parametrize(
+    ("parent_cls", "child_cls"),
+    [(_PickleParentV2, _PickleChildV2), (_PickleParentV1, _PickleChildV1)],
+    ids=["v2", "v1"],
+)
+def test_pickle_roundtrip_after_to_many_link_read(parent_cls, child_cls):
+    import pickle
+
+    orig = parent_cls(id="ex:p", children=[child_cls(id="ex:c1", label="one")])
+    assert [c.label for c in orig.children] == ["one"]
+
+    restored = pickle.loads(pickle.dumps(orig))  # noqa: S301
+    assert "children" not in restored.__dict__
+    assert [c.label for c in restored.children] == ["one"]
+    assert restored.children._owner is restored
+    restored.children.append(child_cls(id="ex:c2", label="two"))
+    assert restored.to_json()["children"] == ["ex:c1", "ex:c2"]
+    assert orig.to_json()["children"] == ["ex:c1"]

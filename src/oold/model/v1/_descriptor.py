@@ -24,6 +24,7 @@ from typing import Any, TypeVar, overload
 from pydantic.v1 import BaseModel, PrivateAttr
 from pydantic.v1.fields import SHAPE_LIST, SHAPE_SET, SHAPE_TUPLE
 from pydantic.v1.main import ModelMetaclass
+from typing_extensions import Self
 
 from oold.model._compat import LinkedApiMixin
 from oold.model._descriptor import (
@@ -267,6 +268,49 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
         if missing:
             # see the v2 note: enforced on a true value, not on key presence
             raise ValueError(f"{', '.join(sorted(missing))} is required but not set")
+
+    def __getstate__(self) -> dict[Any, Any]:
+        # Reading a link caches the resolved value (including a bound
+        # LinkResultList) in __dict__ so warm reads bypass the descriptor.
+        # Excluding cached links keeps copy.deepcopy() and pickle from
+        # replaying LinkResultList.append() before _links exists, and lets the
+        # copy re-bind from its own _links on next read.
+        state = super().__getstate__()
+        links = type(self).__link_fields__
+        if links and state.get("__dict__"):
+            state["__dict__"] = {k: v for k, v in state["__dict__"].items() if k not in links}
+        return state
+
+    def __copy__(self) -> Self:
+        links = type(self).__link_fields__
+        cls = type(self)
+        copied = cls.__new__(cls)
+        object.__setattr__(copied, "__dict__", {k: v for k, v in self.__dict__.items() if k not in links})
+        object.__setattr__(copied, "__fields_set__", set(self.__fields_set__))
+        for name in self.__private_attributes__:
+            if name == "_links":
+                object.__setattr__(
+                    copied,
+                    "_links",
+                    {k: list(v) if isinstance(v, list) else v for k, v in self._links.items()},
+                )
+            elif hasattr(self, name):
+                object.__setattr__(copied, name, getattr(self, name))
+        return copied
+
+    def copy(self, **kwargs: Any) -> Self:
+        cached = {name: self.__dict__.pop(name) for name in type(self).__link_fields__ if name in self.__dict__}
+        try:
+            copied = super().copy(**kwargs)
+        finally:
+            self.__dict__.update(cached)
+        if not kwargs.get("deep", False):
+            object.__setattr__(
+                copied,
+                "_links",
+                {k: list(v) if isinstance(v, list) else v for k, v in self._links.items()},
+            )
+        return copied
 
     def __setattr__(self, name: str, value: Any, internal: bool = False) -> None:
         # internal=True means "write the value as given": BaseController passes

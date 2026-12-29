@@ -7,6 +7,19 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.3 (2026-12-29)
+
+### Bug Fixes
+
+- Honour exclude_defaults for link fields
+  ([`f2698a6`](https://github.com/OO-LD/oold-python/commit/f2698a65498a2dacace67d377acd3a5c35a28116))
+
+### Build System
+
+- Require uv 0.10.12, the version CI pins
+  ([`eb04ed5`](https://github.com/OO-LD/oold-python/commit/eb04ed515fc34952e35e6e002162a8e0f5ee6d21))
+
+
 ## v2.6.2 (2026-12-28)
 
 ### Bug Fixes

@@ -18,7 +18,8 @@ def test_field_path_splits_on_dots(field, expected):
 
 @pytest.mark.parametrize("field", ["", ".a", "a.", "a..b"])
 def test_field_path_rejects_empty_segments(field):
-    with pytest.raises(ValueError, match="empty segment"):
+    # an empty segment is not an identifier either
+    with pytest.raises(ValueError, match="not a Python identifier"):
         field_path(field)
 
 

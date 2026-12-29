@@ -196,6 +196,8 @@ Person[Person.address.city == "Berlin"]
 
 The condition carries the dotted path `address.city`. You can also write it by hand with `Condition(field="address.city", ...)`. A document where the path is missing never matches, not even for `!=`.
 
+Every segment of a path is a Python identifier, which is what attribute chaining produces. `Condition(field="tags.0")` or a field that is an IRI raises `ValueError` when the condition is built, as a digit after a dot is a syntax error in JSONPath. A `Condition` without an operator means equality, in every store.
+
 Paths reach embedded objects only:
 
 - A link is an IRI reference, not an embedded object. Compare it with an IRI (`Person.knows == "ex:bob"`). `Person.knows.name` raises, because following a link means looking up another document.
@@ -206,7 +208,6 @@ Paths reach embedded objects only:
 
 | | SimpleDictDocumentStore | PostgresDocumentStore |
 | --- | --- | --- |
-| A key that contains a dot | matches as a literal key first | always read as a path |
 | A range on mixed types (`age < 36` on a string) | raises `TypeError` | does not match |
 | Strings in a range | Python ordering | database collation |
 | Result order | not defined | by IRI |

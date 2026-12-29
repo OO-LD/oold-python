@@ -137,21 +137,19 @@ def test_a_path_into_a_scalar_does_not_match(query_store):
     assert _matches(query_store, condition) == set()
 
 
-@pytest.mark.parametrize("field", ["address..city", ".address", "address."])
-def test_a_malformed_path_is_rejected(query_store, field):
-    condition = Condition(field=field, operator=ComparisonOperator.EQ, value="Berlin")
+@pytest.mark.parametrize(
+    "field",
+    ["address..city", ".address", "address.", "tags.0", "meta.2024", "http://example.org/p", "address.city-name"],
+    ids=["empty-inner", "empty-head", "empty-tail", "digit-index", "digit-key", "iri", "hyphen"],
+)
+def test_a_path_that_is_not_identifiers_is_rejected_at_construction(field):
+    """A path is what attribute chaining produces: Python identifiers only.
 
-    with pytest.raises(ValueError, match="empty segment"):
-        _matches(query_store, condition)
-
-
-def test_a_dotted_literal_key_still_matches_in_the_dict_store():
-    store = SimpleDictDocumentStore()
-    store.store_json_dicts({"ex:lit": {"id": "ex:lit", "http://example.org/p": "x"}})
-
-    assert store._query(Condition(field="http://example.org/p", operator=ComparisonOperator.EQ, value="x")) == {
-        "ex:lit"
-    }
+    Rejected before any store sees it, so no store can read it differently -
+    Postgres used to take a digit segment as an array index for != and ranges.
+    """
+    with pytest.raises(ValueError, match="not a Python identifier"):
+        Condition(field=field, operator=ComparisonOperator.EQ, value="x")
 
 
 def test_a_document_that_is_none_never_matches():
@@ -164,3 +162,10 @@ def test_a_document_that_is_none_never_matches():
 def test_a_condition_keeps_a_bool_a_bool():
     """Every backend renders the value by its Python type; True must not arrive as 1."""
     assert Condition(field="active", operator=ComparisonOperator.EQ, value=True).value is True
+
+
+def test_a_condition_without_an_operator_means_equality(query_store):
+    """The in-memory store used to raise KeyError on it while Postgres compared."""
+    assert Condition(field="name", value="Ada").operator == ComparisonOperator.EQ
+    assert Condition(field="name", operator=None, value="Ada").operator == ComparisonOperator.EQ
+    assert _matches(query_store, Condition(field="name", operator=None, value="Ada")) == {"ex:ada"}

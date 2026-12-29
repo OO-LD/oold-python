@@ -18,7 +18,10 @@ def test_measure_records_time_and_cpu():
 
     result = measure("busy", busy, triples=1_000)
     assert result.wall_s > 0
-    assert 0 < result.cpu_s <= result.wall_s * 1.5
+    # Windows advances process_time in 1/64 s scheduler ticks, though
+    # get_clock_info reports 100 ns, so a run of ~20 ms can read two ticks of
+    # CPU time. Allow those ticks; a CPU/wall mix-up is still far outside.
+    assert 0 < result.cpu_s <= result.wall_s * 1.5 + 2 / 64
     assert result.throughput == pytest.approx(1_000 / result.wall_s)
     assert result.heap_peak_bytes is None
 

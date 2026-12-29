@@ -7,6 +7,19 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.4 (2026-12-29)
+
+### Bug Fixes
+
+- **backend**: One reading of a query condition in every store
+  ([`aa6d0ac`](https://github.com/OO-LD/oold-python/commit/aa6d0acab514107ed67c735a447076d267c32b3b))
+
+### Testing
+
+- Allow Windows' 1/64 s CPU clock tick in the harness check
+  ([`22e4a86`](https://github.com/OO-LD/oold-python/commit/22e4a869943f14a0142309b13b0f23ebb396f54c))
+
+
 ## v2.6.3 (2026-12-29)
 
 ### Bug Fixes

@@ -22,7 +22,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from oold.utils.mappings import context_of, set_name
+from oold.utils.mappings import context_of, set_ids, set_name
 
 #: SSSOM columns written, in order.
 COLUMNS = (
@@ -210,20 +210,19 @@ def collect(
                     if not isinstance(fragment, dict):
                         continue
                     meta = fragment.get("x-oold-sssom") or {}
-                    set_id = meta.get("mapping_set_id")
-                    if not set_id:
-                        continue
-                    sets.setdefault(set_name(set_id), []).append(
-                        row(
-                            term,
-                            subject_of(context, term),
-                            meta.get("predicate_id", EXACT),
-                            iri,
-                            meta.get("comment", ""),
-                            meta.get("object_source", ""),
-                            meta.get("object_source_version", ""),
+                    # An entry may belong to several sets, and appears in each of them.
+                    for set_id in set_ids(fragment):
+                        sets.setdefault(set_name(set_id), []).append(
+                            row(
+                                term,
+                                subject_of(context, term),
+                                meta.get("predicate_id", EXACT),
+                                iri,
+                                meta.get("comment", ""),
+                                meta.get("object_source", ""),
+                                meta.get("object_source_version", ""),
+                            )
                         )
-                    )
     return sets, curie_map
 
 

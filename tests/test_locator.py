@@ -84,7 +84,7 @@ def test_loader_feeds_the_inheritance_chain(tree):
 
     locator = Locator(tree, [RULE])
     key = str((tree / "materials" / "Material.schema.json").resolve())
-    lineage = chain(locator.read(key), locator.loader(key))
+    lineage = chain(locator.read(key), locator.resolve, key)
     assert declared_context(lineage)["name"] == "ex:name"
 
 
@@ -231,3 +231,21 @@ def test_applicable_schemas_puts_an_inherited_base_before_the_document_itself(tm
 
     assert schemas[-1]["@context"] == {"name": "ex:derived"}
     assert declared_context(schemas) == {"name": "ex:derived"}
+
+
+def test_a_reference_resolves_against_the_document_it_sits_in(tmp_path):
+    """a/Leaf -> ../b/Mid -> Base must read b/Base, not a/Base."""
+    root = tmp_path / "modules"
+    write(
+        root / "b" / "Base.schema.json",
+        {
+            "@context": {"name": "ex:name"},
+            "x-oold-context": {"name": {"other:label": {"x-oold-sssom": {"mapping_set_id": "s"}}}},
+        },
+    )
+    write(root / "b" / "Mid.schema.json", {"allOf": [{"$ref": "Base.schema.json"}]})
+    key = write(root / "a" / "Leaf.schema.json", {"@context": {}, "allOf": [{"$ref": "../b/Mid.schema.json"}]})
+
+    schemas = Locator(root).applicable_schemas(key)
+
+    assert mapping_sets(schemas) == ["s"]

@@ -117,6 +117,20 @@ def test_a_synonym_with_no_set_is_not_collected():
     assert "emmo" not in sets
 
 
+def test_a_synonym_in_several_sets_lands_in_each():
+    schema = {
+        "@context": {"name": "ex:name"},
+        "x-oold-context": {
+            "name": {
+                "ex:label": {"x-oold-sssom": {"mapping_set_id": [SET_A, "https://example.org/sets/qudt.sssom.tsv"]}}
+            }
+        },
+    }
+    sets, _ = collect([group(schema)], own_prefix=OWN)
+    assert [row["object_id"] for row in sets["emmo"]] == ["ex:label"]
+    assert [row["object_id"] for row in sets["qudt"]] == ["ex:label"]
+
+
 def test_a_label_is_attached_where_one_is_known():
     labels = {"https://vocab.example/label": {"label": "preferred label"}}
     sets, _ = collect([group(SCHEMA)], own_prefix=OWN, labels=labels)

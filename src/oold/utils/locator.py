@@ -18,7 +18,7 @@ which is how sibling schemas point at each other.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -127,18 +127,15 @@ class Locator:
             self._documents[key] = json.loads(Path(key).read_text(encoding=self.encoding))
         return self._documents[key]
 
-    def loader(self, origin: str | None) -> Callable[[str], dict[str, Any] | None]:
-        """A ``$ref`` resolver for :func:`oold.utils.mappings.chain`, relative to ``origin``.
+    def resolve(self, ref: str, origin: str | None) -> tuple[str, dict[str, Any]] | None:
+        """``ref``, written in the document keyed ``origin``, as ``(key, document)``.
 
+        This is the :data:`~oold.utils.mappings.Resolver` for :func:`oold.utils.mappings.chain`.
         Returns ``None`` for a reference the tree cannot reach, which is what makes a chain
         walk skip that branch instead of failing on half-written input.
         """
-
-        def resolve(ref: str) -> dict[str, Any] | None:
-            key = self.locate(ref, origin)
-            return self.read(key) if key is not None else None
-
-        return resolve
+        key = self.locate(ref, origin)
+        return (key, self.read(key)) if key is not None else None
 
     def context_chain(self, key: str) -> list[str]:
         """``key`` and every document it names as a context, base first.
@@ -194,5 +191,5 @@ class Locator:
 
         documents = [self.read(member) for member in self.context_chain(key)]
         known = {id(document) for document in documents}
-        inherited = [document for document in chain(self.read(key), self.loader(key)) if id(document) not in known]
+        inherited = [document for document in chain(self.read(key), self.resolve, key) if id(document) not in known]
         return [*documents[:-1], *inherited, documents[-1]]

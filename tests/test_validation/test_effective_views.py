@@ -8,7 +8,6 @@ set which loses something says so.
 from oold.validation.effective_views import (
     CHECK_ID,
     View,
-    canonical,
     effective_context,
     effective_views,
     undefined_terms,
@@ -25,16 +24,11 @@ BASE = {
         "type": "@type",
         "id": "@id",
         "name": "ex:name",
-        "size": {"@id": "ex:size", "@type": "http://www.w3.org/2001/XMLSchema#double"},
+        "size": "ex:size",
     },
     "x-oold-context": {
         "name": {"other:label": {"x-oold-sssom": {"mapping_set_id": SET_A}}},
-        "size": {
-            "other:extent": {
-                "@type": "http://www.w3.org/2001/XMLSchema#double",
-                "x-oold-sssom": {"mapping_set_id": SET_B},
-            }
-        },
+        "size": {"other:extent": {"x-oold-sssom": {"mapping_set_id": SET_B}}},
     },
 }
 
@@ -90,6 +84,41 @@ def test_a_reading_that_only_changes_the_shape_still_counts_as_lossless():
     assert views["a"].triples == 1
 
 
+def test_a_set_that_maps_two_terms_onto_one_iri_is_reported_lossy():
+    """The graph survives, but both values come back under one key."""
+    schema = {
+        "@context": {"ex": "https://example.org/", "id": "@id", "given": "ex:given", "family": "ex:family"},
+        "x-oold-context": {
+            "given": {"ex:name": {"x-oold-sssom": {"mapping_set_id": SET_A}}},
+            "family": {"ex:name": {"x-oold-sssom": {"mapping_set_id": SET_A}}},
+        },
+    }
+    instance = {"@id": "https://example.org/p", "given": "Jane", "family": "Doe"}
+    views = {view.label: view for view in effective_views(instance, [schema])}
+    assert views["consensus"].lossless
+    assert not views["a"].lossless
+    assert views["a"].triples == 2
+
+
+def test_a_set_that_turns_an_array_into_a_scalar_is_reported_lossy():
+    schema = {"@context": {"ex": "https://example.org/", "id": "@id", "tags": "ex:tag"}}
+    view = effective_views({"@id": "https://example.org/t", "tags": ["only"]}, [schema], set_ids=[None])[0]
+    assert not view.lossless
+
+
+def test_a_set_container_keeps_a_single_value_an_array():
+    schema = {"@context": {"ex": "https://example.org/", "id": "@id", "tags": {"@id": "ex:tag", "@container": "@set"}}}
+    view = effective_views({"@id": "https://example.org/t", "tags": ["only"]}, [schema], set_ids=[None])[0]
+    assert view.lossless, view.restored
+
+
+def test_a_blank_root_whose_nested_node_has_the_same_keys_is_still_found():
+    schema = {"@context": {"ex": "https://example.org/", "name": "ex:name", "knows": "ex:knows"}}
+    instance = {"name": "a", "knows": {"name": "b", "knows": {"name": "c"}}}
+    view = effective_views(instance, [schema], set_ids=[None])[0]
+    assert view.lossless, view.restored
+
+
 def test_a_broken_promoted_context_is_reported_rather_than_raised():
     schema = {
         "@context": {"ex": "https://example.org/", "name": "ex:name"},
@@ -111,12 +140,6 @@ def test_effective_context_resolves_a_scoped_reference_when_a_source_is_given():
     schema = {"@context": {"part": {"@id": "ex:part", "@context": "Leaf.schema.json"}}}
     assert effective_context([schema])["part"]["@context"] == "Leaf.schema.json"
     assert effective_context([schema], None, "Root.schema.json", Source())["part"]["@context"] == {"leaf": "ex:leaf"}
-
-
-def test_canonical_drops_the_metadata_keys_but_keeps_order_and_cardinality():
-    value = {"$schema": "S", "@context": {}, "a": ["y", "x"], "b": "one"}
-    assert canonical(value) == {"a": ["y", "x"], "b": "one"}
-    assert canonical({"a": ["x"]}) != canonical({"a": "x"})
 
 
 def test_undefined_terms_looks_inside_nested_values():

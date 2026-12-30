@@ -7,6 +7,14 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.5 (2026-12-30)
+
+### Bug Fixes
+
+- **examples**: Import the editor example's contexts by absolute IRI
+  ([`1063e9e`](https://github.com/OO-LD/oold-python/commit/1063e9e9c4b1ea3f7d72aa08d6c4bf9a827e8a80))
+
+
 ## v2.6.4 (2026-12-29)
 
 ### Bug Fixes

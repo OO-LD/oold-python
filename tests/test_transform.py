@@ -242,6 +242,39 @@ def test_graph_input_is_framed():
     assert result["address"]["name"] == "Somewhere"
 
 
+def test_graph_input_is_framed_on_a_type_and_properties_the_leaf_inherits():
+    """OOLD-EXT-68fa: the frame follows the class type and properties of the whole chain."""
+    context = {
+        "schema": "http://schema.org/",
+        "demo": DEMO,
+        "type": "@type",
+        "id": "@id",
+        "name": "schema:name",
+        "address": {"@id": "schema:address", "@type": "@id"},
+    }
+    base = _schema(
+        context,
+        properties={
+            "name": {"type": "string"},
+            "address": {"type": "object", "properties": {"name": {"type": "string"}}},
+        },
+        **{"x-oold-instance-rdf-type": ["schema:Person"]},
+    )
+    leaf = _schema({}, properties={"name": {"type": "string"}})
+    graph = {
+        "@context": context,
+        "@graph": [
+            {"id": "demo:p1", "type": "schema:Person", "name": "Jane", "address": "demo:a1"},
+            {"id": "demo:a1", "name": "Somewhere"},
+        ],
+    }
+
+    result = from_rdf(graph, [base, leaf], format=JSON_LD)
+
+    assert result.get("id") == "demo:p1", result
+    assert result["address"] == {"id": "demo:a1", "name": "Somewhere"}
+
+
 # -- export ------------------------------------------------------------------
 
 

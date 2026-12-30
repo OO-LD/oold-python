@@ -334,13 +334,28 @@ def from_rdf(
     if frame is None and _is_graph_document(document) and schemas:
         from oold.validation.frame import schema_to_frame
 
-        frame = schema_to_frame(schemas[-1], context)
+        frame = schema_to_frame(_chain_view(schemas), context)
 
     if frame is not None:
         result = jsonld.frame(document, frame, {**(options or {}), "omitDefault": True})
     else:
         result = jsonld.compact(document, context, {**(options or {})})
     return _strip_blank_ids(result, _id_keys(context))
+
+
+def _chain_view(schemas: list[dict[str, Any]]) -> dict[str, Any]:
+    """The most derived schema with its bases attached as ``allOf`` members, nearest first.
+
+    A frame is derived from one schema, but the class type and the properties it needs may be
+    declared by a base the chain reached through a ``$ref`` (``OOLD-EXT-68fa``). Attached
+    inline, they are found by the same ``allOf`` walk that reads a dereferenced schema, and the
+    nearest declaration still wins.
+    """
+    leaf = schemas[-1]
+    bases = list(reversed(schemas[:-1]))
+    if not bases:
+        return leaf
+    return {**leaf, "allOf": [*bases, *(leaf.get("allOf") or [])]}
 
 
 def transform(

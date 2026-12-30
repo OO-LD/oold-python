@@ -20,7 +20,7 @@ class Entity(LinkedBaseModel):
                 # literal property
                 "name": "schema:name",
             },
-            "iri": "Entity.json",  # the IRI of the schema
+            "$id": "https://example.com/Entity.json",  # where the schema lives
         }
     )
     type: str | None = Field(
@@ -50,7 +50,7 @@ class Person(Entity):
     model_config = ConfigDict(
         json_schema_extra={
             "@context": [
-                "Entity.json",  # import the context of the parent class
+                "https://example.com/Entity.json",  # import the context of the parent class
                 {
                     # object property definition
                     "hobbies": {
@@ -64,7 +64,7 @@ class Person(Entity):
                     },
                 },
             ],
-            "iri": "Person.json",
+            "$id": "https://example.com/Person.json",
             "defaultProperties": ["type", "name", "hobbies"],
         }
     )
@@ -74,7 +74,7 @@ class Person(Entity):
     knows: list["Person"] | None = Field(
         None,
         # object property pointing to another Person
-        json_schema_extra={"range": "Person.json"},
+        json_schema_extra={"range": "https://example.com/Person.json"},
     )
 
 

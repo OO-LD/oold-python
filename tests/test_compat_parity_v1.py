@@ -137,3 +137,29 @@ def test_api_surface_present():
     ]
     missing = [a for a in required if not hasattr(LinkedBaseModelV1, a)]
     assert missing == [], f"missing downstream API: {missing}"
+
+
+def test_legacy_parse_obj_hands_unmatched_input_to_pydantic():
+    """Neither a str, a list nor a dict used to fall off the end and answer
+    None; pydantic v1 coerces any mapping, so it must get the chance."""
+    from types import MappingProxyType
+
+    class M(LegacyLinkedBaseModel):
+        id: str
+        type: str | None = "ex:SPO"
+
+    m = M.parse_obj(MappingProxyType({"id": "ex:po"}))
+    assert isinstance(m, M)
+    assert m.id == "ex:po"
+
+
+def test_iris_property_assignment_matches_setattr():
+    """The getter-only override dropped the mixin's setter: assigning through
+    the property itself, as object.__setattr__ does, raised AttributeError
+    while the ordinary assignment went through __setattr__'s special case."""
+    _, M = build(LinkedBaseModelV1, "IP")
+    via_setattr = M(id="ex:a")
+    via_setattr.__iris__ = {"one": "ex:IP1"}
+    via_property = M(id="ex:b")
+    object.__setattr__(via_property, "__iris__", {"one": "ex:IP1"})
+    assert via_property.get_iri_ref("one") == via_setattr.get_iri_ref("one") == "ex:IP1"

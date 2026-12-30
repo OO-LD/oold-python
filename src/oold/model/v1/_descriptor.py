@@ -33,6 +33,7 @@ from oold.model._descriptor import (
     _AutoLink,
     _Constructing,
     _default_iris,
+    _matches_link_default,
 )
 
 _MANY_SHAPES = {SHAPE_LIST, SHAPE_SET, SHAPE_TUPLE}
@@ -187,7 +188,7 @@ class LinkedBaseModelMetaClass(ModelMetaclass):
         for klass in cls.__mro__:
             fields = klass.__dict__.get("__fields__")
             if fields and name in fields:
-                return FieldProxy(name, getattr(fields[name], "default", None))
+                return FieldProxy(name, getattr(fields[name], "default", None), fields[name])
         raise AttributeError(name)
 
     @overload
@@ -261,7 +262,8 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
                 link_data[_name] = _iris
         for key, value in link_data.items():
             link_fields[key].set_value(self, value)
-        missing = [name for name, d in link_fields.items() if d.required_iri and not self._links.get(name)]
+        # presence, not truthiness: an explicitly empty list satisfies `required`
+        missing = [name for name, d in link_fields.items() if d.required_iri and name not in self._links]
         if missing:
             # see the v2 note: enforced on a true value, not on key presence
             raise ValueError(f"{', '.join(sorted(missing))} is required but not set")
@@ -293,6 +295,13 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
             if iris:
                 out[name] = iris
         return out
+
+    @__iris__.setter
+    def __iris__(self, value: dict[str, Any]) -> None:
+        # The getter-only redefinition silently dropped the mixin's setter, so
+        # a direct property assignment lost writes that __setattr__'s special
+        # case still honoured - keep both paths on the mixin's semantics.
+        LinkedApiMixin.__iris__.fset(self, value)
 
     @classmethod
     def _fields(cls) -> dict:
@@ -329,6 +338,11 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
     def dict(self, **kwargs: Any) -> dict[str, Any]:
         """v1 serialisation; link fields collapse to their IRIs."""
         exclude_none = kwargs.pop("exclude_none", False)
+        exclude_defaults = bool(kwargs.get("exclude_defaults"))
+        exclude = kwargs.get("exclude") or ()
+        # The link keys are written back after super().dict() has applied the
+        # exclusions, so each has to be filtered again here or it reappears.
+        skip_unset = bool(exclude_none or exclude_defaults or kwargs.get("exclude_unset"))
         links = type(self).__link_fields__
         # Reading a link caches the resolved value in __dict__, which pydantic v1
         # serialises - so whether a link had been read changed the output. Drop
@@ -340,9 +354,12 @@ class LinkedBaseModel(BaseModel, LinkedApiMixin, metaclass=LinkedBaseModelMetaCl
             self.__dict__.update(cached)
         for name, descr in links.items():
             iris = descr.iris(self)
+            d.pop(name, None)
             if iris:
+                if exclude_defaults and _matches_link_default(type(self), name, iris):
+                    continue
                 d[name] = iris
-            else:
+            elif not (skip_unset or name in exclude):
                 d[name] = None
         if exclude_none:
             d = {k: v for k, v in d.items() if v is not None}

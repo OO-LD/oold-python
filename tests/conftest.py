@@ -7,6 +7,8 @@ run already, which is why the fixtures below always restore.
 """
 
 import importlib.util
+import os
+import uuid
 
 import pytest
 
@@ -62,6 +64,7 @@ def _restore_global_registries():
 
     registries = [
         interface._resolvers,
+        interface._backends,
         _types,
         _types_v1,
         _controller_types,
@@ -75,6 +78,41 @@ def _restore_global_registries():
     for registry, snapshot in zip(registries, saved, strict=True):
         registry.clear()
         registry.update(snapshot)
+
+
+@pytest.fixture
+def make_postgres_store():
+    """Build PostgresDocumentStores on their own tables, dropped afterwards.
+
+    Skips unless ``OOLD_TEST_POSTGRES_URL`` points at a live server, so the
+    default suite and the OS/Python matrix never need one.
+    """
+    pytest.importorskip("psycopg")
+    dsn = os.environ.get("OOLD_TEST_POSTGRES_URL")
+    if not dsn:
+        pytest.skip("OOLD_TEST_POSTGRES_URL is not set")
+
+    from psycopg import sql
+
+    from oold.backend.postgres import PostgresDocumentStore
+
+    stores = []
+
+    def _make(table: str | None = None, **kwargs):
+        store = PostgresDocumentStore(dsn=dsn, table=table or f"entities_{uuid.uuid4().hex}", **kwargs)
+        stores.append(store)
+        return store
+
+    yield _make
+    for store in stores:
+        store._connection().execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(store.table)))
+        store.close()
+
+
+@pytest.fixture
+def postgres_store(make_postgres_store):
+    """A PostgresDocumentStore on its own table."""
+    return make_postgres_store()
 
 
 def pytest_configure(config):

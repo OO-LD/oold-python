@@ -36,6 +36,7 @@ from oold.backend.interface import (
     get_backend,
     get_resolver,
 )
+from oold.model._paths import NestedReadOnlyField, nested_default, nested_field
 from oold.static import (
     GenericLinkedBaseModel,
     export_jsonld,
@@ -98,6 +99,13 @@ class FieldProxy:
 
     def __getattr__(self, name):
         d = object.__getattribute__(self, "_default")
+        parent_name = object.__getattribute__(self, "name")
+        nested = nested_field(object.__getattribute__(self, "parent"), parent_name, name)
+        if nested is not None:
+            has_default = d is not None and d is not PydanticUndefined
+            default = nested_default(d, has_default, name, nested)
+            has_nested = default is not None and default is not PydanticUndefined
+            return NestedReadOnlyField(f"{parent_name}.{name}", default, has_nested, nested)
         if d is not None and d is not PydanticUndefined:
             return getattr(d, name)
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
@@ -686,8 +694,10 @@ class _LinkedBaseModelLegacy(BaseModel, GenericLinkedBaseModel, metaclass=_Linke
                 if node:
                     node_list.append(node)
             return node_list
-        elif isinstance(obj, dict):
-            super().model_validate(obj, strict=strict, from_attributes=from_attributes, context=context)
+        # Everything else is pydantic's own job - and the result has to be
+        # returned: the dict branch used to call super() and fall off the end,
+        # so model_validate({...}) answered None on the legacy binding.
+        return super().model_validate(obj, strict=strict, from_attributes=from_attributes, context=context)
 
     def __init__(self, *a, **kw):
         # Accept a model instance as first positional arg:
@@ -793,7 +803,9 @@ class _LinkedBaseModelLegacy(BaseModel, GenericLinkedBaseModel, metaclass=_Linke
             # pydantic v2
             extra = self.model_fields[name].json_schema_extra
 
-            if extra and "x-oold-required-iri" in extra and name not in self.__iris__:
+            # the value decides, not the key: OoldField(required=False) writes
+            # x-oold-required-iri: False to say the opposite of required
+            if extra and extra.get("x-oold-required-iri") and name not in self.__iris__:
                 raise ValueError(f"{name} is required but not set")
 
     def _handle_value(self, name, value):
@@ -1468,7 +1480,9 @@ else:  # pragma: no cover
 from oold.model._descriptor import Link as Link  # noqa: E402
 from oold.model._descriptor import LinkList as LinkList  # noqa: E402
 from oold.model._descriptor import LinkNotResolved as LinkNotResolved  # noqa: E402
+from oold.model._descriptor import LinkNotSet as LinkNotSet  # noqa: E402
 from oold.model._descriptor import LinkResultList as LinkResultList  # noqa: E402
+from oold.model._descriptor import LinkUnresolvable as LinkUnresolvable  # noqa: E402
 from oold.model._descriptor import OoldExtra as OoldExtra  # noqa: E402
 from oold.model._descriptor import OoldField as OoldField  # noqa: E402
 

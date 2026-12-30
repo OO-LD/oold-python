@@ -8,6 +8,13 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
+# A new push to a pull request stops the run it supersedes, so its queued jobs
+# stop competing for runners. Runs on main are never cancelled: each one may
+# precede a release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   quality:
     runs-on: ubuntu-latest
@@ -42,6 +49,19 @@ jobs:
       matrix:
         platform: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # macOS only at the two ends of the supported range. GitHub's macOS arm64
+        # pool is capacity constrained: a job it cannot place within about 15
+        # minutes is cancelled ("not acquired by Runner of type hosted"), which
+        # hit one macOS job in five. What is platform-specific - paths, line
+        # endings, wheels - shows at either end; the versions between run on
+        # Ubuntu and Windows.
+        exclude:
+          - platform: macos-latest
+            python-version: "3.11"
+          - platform: macos-latest
+            python-version: "3.12"
+          - platform: macos-latest
+            python-version: "3.13"
       fail-fast: false
     defaults:
       run:
@@ -66,6 +86,58 @@ jobs:
         if: ${{ matrix.platform == 'ubuntu-latest' && matrix.python-version == '3.11' }}
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  tests-postgres:
+    # Real PostgreSQL via a service container, which only Linux runners support. One Python
+    # version is enough: the matrix above already covers the interpreters.
+    name: tests-postgres (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        postgres: ["16", "17", "18"]
+      fail-fast: false
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      OOLD_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up the environment
+        uses: ./.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+
+      - name: Run the postgres tests
+        run: >-
+          uv run python -m pytest tests -m postgres --cov --cov-config=pyproject.toml
+          --cov-report=xml --benchmark-disable --junitxml="$RUNNER_TEMP/postgres-junit.xml"
+
+      - name: Upload coverage reports to Codecov on PostgreSQL 17
+        # Codecov merges this with the main upload, where these tests skip.
+        uses: codecov/codecov-action@v4
+        if: ${{ matrix.postgres == '17' }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Fail if any postgres test was skipped
+        # A wrong URL or a missing driver skips these tests, and a skip counts as a pass.
+        run: |
+          if grep -q "<skipped" "$RUNNER_TEMP/postgres-junit.xml"; then
+            echo "postgres tests were skipped, so nothing ran against PostgreSQL ${{ matrix.postgres }}" >&2
+            exit 1
+          fi
 
   validate-schemas:
     # Runs the OO-LD validator over the committed fixtures, offline, so a regression in the

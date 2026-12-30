@@ -7,6 +7,103 @@ not edit released sections by hand.
 
 <!-- version list -->
 
+## v2.6.5 (2026-12-30)
+
+### Bug Fixes
+
+- **examples**: Import the editor example's contexts by absolute IRI
+  ([`1063e9e`](https://github.com/OO-LD/oold-python/commit/1063e9e9c4b1ea3f7d72aa08d6c4bf9a827e8a80))
+
+
+## v2.6.4 (2026-12-29)
+
+### Bug Fixes
+
+- **backend**: One reading of a query condition in every store
+  ([`aa6d0ac`](https://github.com/OO-LD/oold-python/commit/aa6d0acab514107ed67c735a447076d267c32b3b))
+
+### Testing
+
+- Allow Windows' 1/64 s CPU clock tick in the harness check
+  ([`22e4a86`](https://github.com/OO-LD/oold-python/commit/22e4a869943f14a0142309b13b0f23ebb396f54c))
+
+
+## v2.6.3 (2026-12-29)
+
+### Bug Fixes
+
+- Honour exclude_defaults for link fields
+  ([`f2698a6`](https://github.com/OO-LD/oold-python/commit/f2698a65498a2dacace67d377acd3a5c35a28116))
+
+### Build System
+
+- Require uv 0.10.12, the version CI pins
+  ([`eb04ed5`](https://github.com/OO-LD/oold-python/commit/eb04ed515fc34952e35e6e002162a8e0f5ee6d21))
+
+
+## v2.6.2 (2026-12-28)
+
+### Bug Fixes
+
+- Accept an inline allOf entry when aggregating generated schemas
+  ([`4ebf70b`](https://github.com/OO-LD/oold-python/commit/4ebf70b8bafdf1e0d2bb380e114f21afb87c5933))
+
+### Continuous Integration
+
+- Run macOS at the ends of the Python range, cancel superseded runs
+  ([`84db62d`](https://github.com/OO-LD/oold-python/commit/84db62d1715d873f38934fe221789f0f8a0c6d2b))
+
+
+## v2.6.1 (2026-12-23)
+
+### Build System
+
+- Keep the static IPython import, scope ty's unused-ignore
+  ([`8a3dd7d`](https://github.com/OO-LD/oold-python/commit/8a3dd7d27728e5e09246c5f31a52ec88a3a7cb99))
+
+
+## v2.6.0 (2026-12-22)
+
+
+## v2.5.0 (2026-12-22)
+
+### Build System
+
+- Lock ty 0.0.114 and fix the agent contextmanager annotation
+  ([`e774054`](https://github.com/OO-LD/oold-python/commit/e774054db0a11ea9ffd28f7c266d2f9cfbf7737f))
+
+- Narrow Resolver.format to LinkedDataFormat
+  ([`7c2f6f5`](https://github.com/OO-LD/oold-python/commit/7c2f6f5215874842cb37fc7803859eafc37f32e2))
+
+### Testing
+
+- Cover the three bugs the ty upgrade surfaced
+  ([`77fdd6d`](https://github.com/OO-LD/oold-python/commit/77fdd6da31b6441ccbe5b5f7c02d511809fcc26e))
+
+
+## v2.4.0 (2026-11-29)
+
+
+## v2.3.3 (2026-11-20)
+
+### Bug Fixes
+
+- A bare Link[T] annotation is required, like any bare annotation
+  ([`0fe5cac`](https://github.com/OO-LD/oold-python/commit/0fe5cac36a3a662d7965409ddf9973cbdaba7f8f))
+
+- Review findings on the requiredness derivation
+  ([`9388510`](https://github.com/OO-LD/oold-python/commit/9388510bc7c8e3594654ececa2f002ab9cb823eb))
+
+
+## v2.3.2 (2026-11-16)
+
+### Bug Fixes
+
+- Exclude pydantic 2.13, which is ~9x slower to construct
+  ([#178](https://github.com/OO-LD/oold-python/pull/178),
+  [`2c3a5c3`](https://github.com/OO-LD/oold-python/commit/2c3a5c38ae48f3ec9c6891f0cd8fd8250c581873))
+
+
 ## v2.3.1 (2026-11-15)
 
 ### Bug Fixes

@@ -31,6 +31,7 @@ from oold.backend.interface import (
     get_backend,
     get_resolver,
 )
+from oold.model._paths import NestedReadOnlyField, nested_default, nested_field
 from oold.static import (
     GenericLinkedBaseModel,
     export_jsonld,
@@ -102,6 +103,13 @@ class FieldProxy:
 
     def __getattr__(self, name):
         d = object.__getattribute__(self, "_default")
+        parent_name = object.__getattribute__(self, "name")
+        nested = nested_field(object.__getattribute__(self, "parent"), parent_name, name)
+        if nested is not None:
+            has_default = d is not None and d is not ...
+            default = nested_default(d, has_default, name, nested)
+            has_nested = default is not None and default is not ...
+            return NestedReadOnlyField(f"{parent_name}.{name}", default, has_nested, nested)
         if d is not None and d is not ...:
             return getattr(d, name)
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
@@ -481,8 +489,8 @@ class _LinkedBaseModelLegacy(_LinkedBaseModel):
                 if node:
                     node_list.append(node)
             return node_list
-        elif isinstance(obj, dict):
-            return super().parse_obj(obj)
+        # everything else is pydantic's job; falling off the end answered None
+        return super().parse_obj(obj)
 
     def __init__(self, *a, **kw):
         # Accept a model instance as first positional arg:
@@ -585,7 +593,8 @@ class _LinkedBaseModelLegacy(_LinkedBaseModel):
             # pydantic v2
             # extra = self.model_fields[name].json_schema_extra
 
-            if extra and "x_oold_required_iri" in extra and name not in self.__iris__:
+            # the value decides, not the key: required=False states the opposite
+            if extra and extra.get("x_oold_required_iri") and name not in self.__iris__:
                 raise ValueError(f"{name} is required but not set")
 
     def _handle_value(self, name, value):
@@ -988,9 +997,9 @@ class _LinkedBaseModelLegacy(_LinkedBaseModel):
         return result
 
     @classmethod
-    def from_json(cls, json_dict: builtins.dict) -> "_LinkedBaseModelLegacy":
+    def from_json(cls, data: builtins.dict) -> "_LinkedBaseModelLegacy":
         """Constructs a model instance from a JSON representation."""
-        return import_json(BaseModel, _LinkedBaseModelLegacy, cls, json_dict, _types, _controller_types)
+        return import_json(BaseModel, _LinkedBaseModelLegacy, cls, data, _types, _controller_types)
 
 
 # Re-export BaseController from v2 module (it's a plain class, no Pydantic dep)
